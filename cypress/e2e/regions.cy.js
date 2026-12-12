@@ -92,8 +92,8 @@ describe('WaveSurfer Regions plugin tests', () => {
           clientY: 10,
         })
         region.element.dispatchEvent(pointerDownEvent)
-        win.document.dispatchEvent(pointerMoveEvent)
-        win.document.dispatchEvent(pointerUpEvent)
+        win.dispatchEvent(pointerMoveEvent)
+        win.dispatchEvent(pointerUpEvent)
 
         expect(region.start).to.be.greaterThan(3)
       })
@@ -168,10 +168,15 @@ describe('WaveSurfer Regions plugin tests', () => {
       expect(regions.getRegions().length).to.equal(0)
 
       regions.addRegion({
-        stat: 3,
+        start: 3,
         end: 8,
         content: 'Region',
         color: 'rgba(0, 100, 0, 0.2)',
+      })
+
+      let regionInitializedEventCalled = false
+      regions.on('region-initialized', () => {
+        regionInitializedEventCalled = true
       })
 
       expect(regions.getRegions().length).to.equal(1)
@@ -190,8 +195,9 @@ describe('WaveSurfer Regions plugin tests', () => {
         clientY: 10,
       })
       win.wavesurfer.getWrapper().dispatchEvent(pointerDownEvent)
-      win.document.dispatchEvent(pointerMoveEvent)
-      win.document.dispatchEvent(pointerUpEvent)
+      win.dispatchEvent(pointerMoveEvent)
+      expect(regionInitializedEventCalled).to.be.true
+      win.dispatchEvent(pointerUpEvent)
 
       // It shouldn't trigger a click
       expect(win.wavesurfer.getCurrentTime()).to.equal(0)
@@ -205,8 +211,8 @@ describe('WaveSurfer Regions plugin tests', () => {
       disableDragSelection()
 
       win.wavesurfer.getWrapper().querySelector('div').dispatchEvent(pointerDownEvent)
-      win.document.dispatchEvent(pointerMoveEvent)
-      win.document.dispatchEvent(pointerUpEvent)
+      win.dispatchEvent(pointerMoveEvent)
+      win.dispatchEvent(pointerUpEvent)
 
       // It should not create any regions because drag selection is disabled
       expect(regions.getRegions().length).to.equal(0)
@@ -331,7 +337,7 @@ describe('WaveSurfer Regions plugin tests', () => {
     })
   })
 
-  xit('should add a region to a specific channel by index', () => {
+  it('should add a region to a specific channel by index', () => {
     cy.window().then((win) => {
       const regionsPlugin = win.wavesurfer.getActivePlugins()[0]
 

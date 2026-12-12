@@ -2,10 +2,12 @@
  * Envelope is a visual UI for controlling the audio volume and add fade-in and fade-out effects.
  */
 
-import BasePlugin, { type BasePluginEvents } from '../base-plugin.js'
-import { makeDraggable } from '../draggable.js'
-import EventEmitter from '../event-emitter.js'
+import { type BasePluginEvents } from '../base-plugin.js'
+import { definePlugin } from '../define-plugin.js'
 import createElement from '../dom.js'
+import { createDragStream } from '../reactive/drag-stream.js'
+import { effect } from '../reactive/store.js'
+import { Scope } from '../scope.js'
 
 export type EnvelopePoint = {
   id?: string
@@ -40,12 +42,17 @@ export type EnvelopePluginEvents = BasePluginEvents & {
   'volume-change': [volume: number]
 }
 
-class Polyline extends EventEmitter<{
-  'point-move': [point: EnvelopePoint, relativeX: number, relativeY: number]
-  'point-dragout': [point: EnvelopePoint]
-  'point-create': [relativeX: number, relativeY: number]
-  'line-move': [relativeY: number]
-}> {
+// Polyline's outward channel: plain constructor-injected callbacks, not an
+// event bus -- it is a private class with exactly one consumer (the setup
+// function below). See the eslint 'extends EventEmitter' ban (R3).
+type PolylineCallbacks = {
+  onPointMove: (point: EnvelopePoint, relativeX: number, relativeY: number) => void
+  onPointDragout: (point: EnvelopePoint) => void
+  onPointCreate: (relativeX: number, relativeY: number) => void
+  onLineMove: (relativeY: number) => void
+}
+
+class Polyline {
   private svg: SVGSVGElement
   private options: Options
   private polyPoints: Map<
@@ -55,12 +62,20 @@ class Polyline extends EventEmitter<{
       circle: SVGEllipseElement
     }
   >
-  private subscriptions: (() => void)[] = []
+  private pointCleanups = new Map<EnvelopePoint, () => void>()
+  // Owns every constructor-registered teardown: the dblclick/touch listeners
+  // and long-press timer below, plus (when dragLine is on) the polyline
+  // drag-stream + its effect. Unified onto one Scope rather than
+  // splitting cleanup between this and a hand-rolled subscriptions array --
+  // destroy() disposes this once instead of draining two separate mechanisms.
+  private scope = new Scope()
+  private cancelPressTimer?: () => void
 
-  constructor(options: Options, wrapper: HTMLElement) {
-    super()
-
-    this.subscriptions = []
+  constructor(
+    options: Options,
+    wrapper: HTMLElement,
+    private callbacks: PolylineCallbacks,
+  ) {
     this.options = options
     this.polyPoints = new Map()
 
@@ -97,6 +112,7 @@ class Polyline extends EventEmitter<{
         points: `0,${height} ${width},${height}`,
         stroke: options.lineColor,
         'stroke-width': options.lineWidth,
+        'vector-effect': 'non-scaling-stroke',
         fill: 'none',
         part: 'polyline',
         style: options.dragLine
@@ -111,69 +127,93 @@ class Polyline extends EventEmitter<{
 
     // Make the polyline draggable along the Y axis
     if (options.dragLine) {
-      this.subscriptions.push(
-        makeDraggable(polyline as unknown as HTMLElement, (_, dy) => {
-          const { height } = svg.viewBox.baseVal
-          const { points } = polyline
-          for (let i = 1; i < points.numberOfItems - 1; i++) {
-            const point = points.getItem(i)
-            point.y = Math.min(height, Math.max(0, point.y + dy))
-          }
-          const circles = svg.querySelectorAll('ellipse')
-          Array.from(circles).forEach((circle) => {
-            const newY = Math.min(height, Math.max(0, Number(circle.getAttribute('cy')) + dy))
-            circle.setAttribute('cy', newY.toString())
-          })
+      const dragStream = createDragStream(polyline)
+      const unsubscribe = effect(() => {
+        const drag = dragStream.signal.value
+        if (!drag || drag.type !== 'move' || drag.deltaY === undefined) return
 
-          this.emit('line-move', dy / height)
-        }),
-      )
+        const rect = svg.getBoundingClientRect()
+        if (!rect.height) return
+        const { height } = svg.viewBox.baseVal
+        const deltaY = (drag.deltaY * height) / rect.height
+        const { points } = polyline
+        for (let i = 1; i < points.numberOfItems - 1; i++) {
+          const point = points.getItem(i)
+          point.y = Math.min(height, Math.max(0, point.y + deltaY))
+        }
+        const circles = svg.querySelectorAll('ellipse')
+        Array.from(circles).forEach((circle) => {
+          const newY = Math.min(height, Math.max(0, Number(circle.getAttribute('cy')) + deltaY))
+          circle.setAttribute('cy', newY.toString())
+        })
+
+        this.callbacks.onLineMove(deltaY / height)
+      }, [dragStream.signal])
+
+      this.scope.add(() => {
+        unsubscribe()
+        dragStream.cleanup()
+      })
     }
 
     // Listen to double click to add a new point
-    svg.addEventListener('dblclick', (e) => {
+    const dblClickListener = (e: MouseEvent) => {
       const rect = svg.getBoundingClientRect()
       const x = e.clientX - rect.left
       const y = e.clientY - rect.top
-      this.emit('point-create', x / rect.width, y / rect.height)
-    })
+      this.callbacks.onPointCreate(x / rect.width, y / rect.height)
+    }
+    this.scope.listen(svg, 'dblclick', dblClickListener as EventListener)
 
     // Long press on touch devices
-    {
-      let pressTimer: number
-
-      const clearTimer = () => clearTimeout(pressTimer)
-
-      svg.addEventListener('touchstart', (e) => {
-        if (e.touches.length === 1) {
-          pressTimer = window.setTimeout(() => {
-            e.preventDefault()
-            const rect = svg.getBoundingClientRect()
-            const x = e.touches[0].clientX - rect.left
-            const y = e.touches[0].clientY - rect.top
-            this.emit('point-create', x / rect.width, y / rect.height)
-          }, 500)
-        } else {
-          clearTimer()
-        }
-      })
-
-      svg.addEventListener('touchmove', clearTimer)
-
-      svg.addEventListener('touchend', clearTimer)
+    const clearTimer = () => {
+      this.cancelPressTimer?.()
+      this.cancelPressTimer = undefined
     }
+
+    const touchStartListener = (e: TouchEvent) => {
+      if (e.touches.length === 1) {
+        this.cancelPressTimer = this.scope.timeout(() => {
+          this.cancelPressTimer = undefined
+          e.preventDefault()
+          const rect = svg.getBoundingClientRect()
+          const x = e.touches[0].clientX - rect.left
+          const y = e.touches[0].clientY - rect.top
+          this.callbacks.onPointCreate(x / rect.width, y / rect.height)
+        }, 500)
+      } else {
+        clearTimer()
+      }
+    }
+
+    this.scope.listen(svg, 'touchstart', touchStartListener as EventListener)
+    this.scope.listen(svg, 'touchmove', clearTimer)
+    this.scope.listen(svg, 'touchend', clearTimer)
   }
 
-  private makeDraggable(draggable: SVGElement, onDrag: (x: number, y: number) => void) {
-    this.subscriptions.push(
-      makeDraggable(
-        draggable as unknown as HTMLElement,
-        onDrag,
-        () => (draggable.style.cursor = 'grabbing'),
-        () => (draggable.style.cursor = 'grab'),
-        1,
-      ),
-    )
+  private makeDraggable(draggable: SVGElement, onDrag: (x: number, y: number) => void): () => void {
+    const dragStream = createDragStream(draggable, { threshold: 1 })
+
+    const unsubscribe = effect(() => {
+      const drag = dragStream.signal.value
+      if (!drag) return
+
+      if (drag.type === 'start') {
+        draggable.style.cursor = 'grabbing'
+      } else if (drag.type === 'move' && drag.deltaX !== undefined && drag.deltaY !== undefined) {
+        const rect = this.svg.getBoundingClientRect()
+        if (!rect.width || !rect.height) return
+        const { width, height } = this.svg.viewBox.baseVal
+        onDrag((drag.deltaX * width) / rect.width, (drag.deltaY * height) / rect.height)
+      } else if (drag.type === 'end') {
+        draggable.style.cursor = 'grab'
+      }
+    }, [dragStream.signal])
+
+    return () => {
+      unsubscribe()
+      dragStream.cleanup()
+    }
   }
 
   private createCircle(x: number, y: number) {
@@ -190,6 +230,7 @@ class Polyline extends EventEmitter<{
         fill: this.options.dragPointFill,
         stroke: this.options.dragPointStroke,
         'stroke-width': '2',
+        'vector-effect': 'non-scaling-stroke',
         style: {
           cursor: 'grab',
           pointerEvents: 'all',
@@ -209,6 +250,12 @@ class Polyline extends EventEmitter<{
     points.removeItem(index)
     circle.remove()
     this.polyPoints.delete(point)
+
+    const cleanup = this.pointCleanups.get(point)
+    if (cleanup) {
+      cleanup()
+      this.pointCleanups.delete(point)
+    }
   }
 
   addPolyPoint(relX: number, relY: number, refPoint: EnvelopePoint) {
@@ -216,7 +263,6 @@ class Polyline extends EventEmitter<{
     const { width, height } = svg.viewBox.baseVal
     const x = relX * width
     const y = height - relY * height
-    const threshold = this.options.dragPointSize / 2
 
     const newPoint = svg.createSVGPoint()
     newPoint.x = relX * width
@@ -229,13 +275,15 @@ class Polyline extends EventEmitter<{
 
     this.polyPoints.set(refPoint, { polyPoint: newPoint, circle })
 
-    this.makeDraggable(circle, (dx, dy) => {
+    const cleanup = this.makeDraggable(circle, (dx, dy) => {
       const newX = newPoint.x + dx
       const newY = newPoint.y + dy
 
       // Remove the point if it's dragged out of the SVG
-      if (newX < -threshold || newY < -threshold || newX > width + threshold || newY > height + threshold) {
-        this.emit('point-dragout', refPoint)
+      const thresholdX = Number(circle.getAttribute('rx'))
+      const thresholdY = Number(circle.getAttribute('ry'))
+      if (newX < -thresholdX || newY < -thresholdY || newX > width + thresholdX || newY > height + thresholdY) {
+        this.callbacks.onPointDragout(refPoint)
         return
       }
 
@@ -253,27 +301,45 @@ class Polyline extends EventEmitter<{
       circle.setAttribute('cy', newY.toString())
 
       // Emit the event passing the point and new relative coordinates
-      this.emit('point-move', refPoint, newX / width, newY / height)
+      this.callbacks.onPointMove(refPoint, newX / width, newY / height)
     })
+
+    this.pointCleanups.set(refPoint, cleanup)
+    this.resizeCircle(circle, svg.clientWidth, svg.clientHeight)
+  }
+
+  private resizeCircle(circle: SVGEllipseElement, clientWidth: number, clientHeight: number) {
+    if (!clientWidth || !clientHeight) return
+    const { width, height } = this.svg.viewBox.baseVal
+    const radius = this.options.dragPointSize / 2
+    circle.setAttribute('rx', ((radius * width) / clientWidth).toString())
+    circle.setAttribute('ry', ((radius * height) / clientHeight).toString())
   }
 
   update() {
     const { svg } = this
-    const aspectRatioX = svg.viewBox.baseVal.width / svg.clientWidth
-    const aspectRatioY = svg.viewBox.baseVal.height / svg.clientHeight
+    // Skip the update if the container is hidden
+    const { clientWidth, clientHeight } = svg
+    if (!clientWidth || !clientHeight) {
+      return
+    }
+
     const circles = svg.querySelectorAll('ellipse')
 
     circles.forEach((circle) => {
-      const radius = this.options.dragPointSize / 2
-      const rx = radius * aspectRatioX
-      const ry = radius * aspectRatioY
-      circle.setAttribute('rx', rx.toString())
-      circle.setAttribute('ry', ry.toString())
+      this.resizeCircle(circle, clientWidth, clientHeight)
     })
   }
 
   destroy() {
-    this.subscriptions.forEach((unsubscribe) => unsubscribe())
+    // Cancels the pending press timer (if any), removes the dblclick/touch
+    // listeners registered in the constructor above, and (when dragLine was
+    // on) unsubscribes the polyline's own drag-stream effect.
+    this.scope.dispose()
+
+    this.pointCleanups.forEach((cleanup) => cleanup())
+    this.pointCleanups.clear()
+
     this.polyPoints.clear()
     this.svg.remove()
   }
@@ -281,205 +347,229 @@ class Polyline extends EventEmitter<{
 
 const randomId = () => Math.random().toString(36).slice(2)
 
-class EnvelopePlugin extends BasePlugin<EnvelopePluginEvents, EnvelopePluginOptions> {
-  protected options: Options
-  private polyline: Polyline | null = null
-  private points: EnvelopePoint[]
-  private throttleTimeout: ReturnType<typeof setTimeout> | null = null
-  private volume = 1
-
-  /**
-   * Create a new Envelope plugin.
-   */
-  constructor(options: EnvelopePluginOptions) {
-    super(options)
-
-    this.points = options.points || []
-
-    this.options = Object.assign({}, defaultOptions, options)
-    this.options.lineColor = this.options.lineColor || defaultOptions.lineColor
-    this.options.dragPointFill = this.options.dragPointFill || defaultOptions.dragPointFill
-    this.options.dragPointStroke = this.options.dragPointStroke || defaultOptions.dragPointStroke
-    this.options.dragPointSize = this.options.dragPointSize || defaultOptions.dragPointSize
-  }
-
-  public static create(options: EnvelopePluginOptions) {
-    return new EnvelopePlugin(options)
-  }
-
-  /**
-   * Add an envelope point with a given time and volume.
-   */
-  public addPoint(point: EnvelopePoint) {
-    if (!point.id) point.id = randomId()
-
-    // Insert the point in the correct position to keep the array sorted
-    const index = this.points.findLastIndex((p) => p.time < point.time)
-    this.points.splice(index + 1, 0, point)
-
-    this.emitPoints()
-
-    // Add the point to the polyline if the duration is available
-    const duration = this.wavesurfer?.getDuration()
-    if (duration) {
-      this.addPolyPoint(point, duration)
-    }
-  }
-
-  /**
-   * Remove an envelope point.
-   */
-  public removePoint(point: EnvelopePoint) {
-    const index = this.points.indexOf(point)
-    if (index > -1) {
-      this.points.splice(index, 1)
-      this.polyline?.removePolyPoint(point)
-      this.emitPoints()
-    }
-  }
-
-  /**
-   * Get all envelope points. Should not be modified directly.
-   */
-  public getPoints(): EnvelopePoint[] {
-    return this.points
-  }
-
-  /**
-   * Set new envelope points.
-   */
-  public setPoints(newPoints: EnvelopePoint[]) {
-    this.points.slice().forEach((point) => this.removePoint(point))
-    newPoints.forEach((point) => this.addPoint(point))
-  }
-
-  /**
-   * Destroy the plugin instance.
-   */
-  public destroy() {
-    this.polyline?.destroy()
-    super.destroy()
-  }
-
-  /**
-   * Get the envelope volume.
-   */
-  public getCurrentVolume(): number {
-    return this.volume
-  }
-
-  /**
-   * Set the envelope volume. 0..1 (more than 1 will boost the volume).
-   */
-  public setVolume(floatValue: number) {
-    this.volume = floatValue
-    this.wavesurfer?.setVolume(floatValue)
-  }
-
-  /** Called by wavesurfer, don't call manually */
-  onInit() {
-    if (!this.wavesurfer) {
-      throw Error('WaveSurfer is not initialized')
-    }
-
-    const { options } = this
-    options.volume = options.volume ?? this.wavesurfer.getVolume()
-
-    this.setVolume(options.volume)
-
-    this.subscriptions.push(
-      this.wavesurfer.on('decode', (duration) => {
-        this.initPolyline()
-
-        this.points.forEach((point) => {
-          this.addPolyPoint(point, duration)
-        })
-      }),
-
-      this.wavesurfer.on('redraw', () => {
-        this.polyline?.update()
-      }),
-
-      this.wavesurfer.on('timeupdate', (time) => {
-        this.onTimeUpdate(time)
-      }),
-    )
-  }
-
-  private emitPoints() {
-    if (this.throttleTimeout) {
-      clearTimeout(this.throttleTimeout)
-    }
-    this.throttleTimeout = setTimeout(() => {
-      this.emit('points-change', this.points)
-    }, 200)
-  }
-
-  private initPolyline() {
-    if (this.polyline) this.polyline.destroy()
-    if (!this.wavesurfer) return
-
-    const wrapper = this.wavesurfer.getWrapper()
-
-    this.polyline = new Polyline(this.options, wrapper)
-
-    this.subscriptions.push(
-      this.polyline.on('point-move', (point, relativeX, relativeY) => {
-        const duration = this.wavesurfer?.getDuration() || 0
-        point.time = relativeX * duration
-        point.volume = 1 - relativeY
-
-        this.emitPoints()
-      }),
-
-      this.polyline.on('point-dragout', (point) => {
-        this.removePoint(point)
-      }),
-
-      this.polyline.on('point-create', (relativeX, relativeY) => {
-        this.addPoint({
-          time: relativeX * (this.wavesurfer?.getDuration() || 0),
-          volume: 1 - relativeY,
-        })
-      }),
-
-      this.polyline.on('line-move', (relativeY) => {
-        this.points.forEach((point) => {
-          point.volume = Math.min(1, Math.max(0, point.volume - relativeY))
-        })
-
-        this.emitPoints()
-
-        this.onTimeUpdate(this.wavesurfer?.getCurrentTime() || 0)
-      }),
-    )
-  }
-
-  private addPolyPoint(point: EnvelopePoint, duration: number) {
-    this.polyline?.addPolyPoint(point.time / duration, point.volume, point)
-  }
-
-  private onTimeUpdate(time: number) {
-    if (!this.wavesurfer) return
-    let nextPoint = this.points.find((point) => point.time > time)
-    if (!nextPoint) {
-      nextPoint = { time: this.wavesurfer.getDuration() || 0, volume: 0 }
-    }
-    let prevPoint = this.points.findLast((point) => point.time <= time)
-    if (!prevPoint) {
-      prevPoint = { time: 0, volume: 0 }
-    }
-    const timeDiff = nextPoint.time - prevPoint.time
-    const volumeDiff = nextPoint.volume - prevPoint.volume
-    const newVolume = prevPoint.volume + (time - prevPoint.time) * (volumeDiff / timeDiff)
-    const clampedVolume = Math.min(1, Math.max(0, newVolume))
-    const roundedVolume = Math.round(clampedVolume * 100) / 100
-
-    if (roundedVolume !== this.getCurrentVolume()) {
-      this.setVolume(roundedVolume)
-      this.emit('volume-change', roundedVolume)
-    }
-  }
+// The public surface returned by setup() below: addPoint/removePoint/
+// getPoints/setPoints/setVolume/getCurrentVolume are Envelope's only public
+// API methods (destroy is chassis-owned by definePlugin, not part of Api).
+type Api = {
+  addPoint: (point: EnvelopePoint) => void
+  removePoint: (point: EnvelopePoint) => void
+  getPoints: () => EnvelopePoint[]
+  setPoints: (newPoints: EnvelopePoint[]) => void
+  setVolume: (floatValue: number) => void
+  getCurrentVolume: () => number
 }
+
+const EnvelopePlugin = definePlugin<EnvelopePluginOptions, EnvelopePluginEvents, Api>(
+  'EnvelopePlugin',
+  (ctx, options) => {
+    const opts: Options = Object.assign({}, defaultOptions, options)
+    // `??`, not `||`: falsy option values are legitimate here (e.g.
+    // `dragPointSize: 0` to hide the drag points) and must not silently fall
+    // back to the defaults. These re-assignments only guard explicitly-passed
+    // `undefined` values, which Object.assign copies over the defaults.
+    opts.lineColor = opts.lineColor ?? defaultOptions.lineColor
+    opts.dragPointFill = opts.dragPointFill ?? defaultOptions.dragPointFill
+    opts.dragPointStroke = opts.dragPointStroke ?? defaultOptions.dragPointStroke
+    opts.dragPointSize = opts.dragPointSize ?? defaultOptions.dragPointSize
+
+    const points: EnvelopePoint[] = options?.points || []
+    let polyline: Polyline | null = null
+    let volume = 1
+    let clearEmitPointsTimeout: (() => void) | null = null
+
+    function emitPoints() {
+      // Replace the pending throttle timeout instead of accumulating one per
+      // call (mirrors the old `throttleTimeout` clearTimeout-then-set).
+      clearEmitPointsTimeout?.()
+      clearEmitPointsTimeout = ctx.scope.timeout(() => {
+        ctx.emit('points-change', points)
+      }, 200)
+    }
+
+    function addPolyPoint(point: EnvelopePoint, duration: number) {
+      polyline?.addPolyPoint(point.time / duration, point.volume, point)
+    }
+
+    function onTimeUpdate(time: number) {
+      // Guards a post-destroy call: ctx.wavesurfer is typed non-null but reads
+      // `undefined` at runtime once destroy() has run (see define-plugin.ts).
+      const duration = ctx.wavesurfer?.getDuration()
+      if (duration === undefined) return
+
+      let nextPoint = points.find((point) => point.time > time)
+      if (!nextPoint) {
+        nextPoint = { time: duration || 0, volume: 0 }
+      }
+      let prevPoint = points.findLast((point) => point.time <= time)
+      if (!prevPoint) {
+        prevPoint = { time: 0, volume: 0 }
+      }
+      const timeDiff = nextPoint.time - prevPoint.time
+      const volumeDiff = nextPoint.volume - prevPoint.volume
+      // The synthesized end point above collapses onto the last real point when that point sits
+      // at the very end of the track, making timeDiff 0. Interpolating then yields NaN, which the
+      // clamp below cannot undo, so hold the last point's volume instead of dividing.
+      const newVolume =
+        timeDiff > 0 ? prevPoint.volume + (time - prevPoint.time) * (volumeDiff / timeDiff) : prevPoint.volume
+      const clampedVolume = Math.min(1, Math.max(0, newVolume))
+      const roundedVolume = Math.round(clampedVolume * 100) / 100
+
+      if (roundedVolume !== volume) {
+        setVolume(roundedVolume)
+        ctx.emit('volume-change', roundedVolume)
+      }
+    }
+
+    function initPolyline() {
+      // Drop the previous polyline (and with it its own listeners, which its
+      // destroy() disposes) before replacing it on every decode
+      polyline?.destroy()
+      polyline = null
+
+      if (!ctx.wavesurfer) return
+
+      const wrapper = ctx.wavesurfer.getWrapper()
+      polyline = new Polyline(opts, wrapper, {
+        onPointMove: (point, relativeX, relativeY) => {
+          const duration = ctx.wavesurfer?.getDuration() || 0
+          point.time = relativeX * duration
+          point.volume = 1 - relativeY
+
+          emitPoints()
+        },
+
+        onPointDragout: (point) => {
+          removePoint(point)
+        },
+
+        onPointCreate: (relativeX, relativeY) => {
+          addPoint({
+            time: relativeX * (ctx.wavesurfer?.getDuration() || 0),
+            volume: 1 - relativeY,
+          })
+        },
+
+        onLineMove: (relativeY) => {
+          points.forEach((point) => {
+            point.volume = Math.min(1, Math.max(0, point.volume - relativeY))
+          })
+
+          emitPoints()
+
+          onTimeUpdate(ctx.wavesurfer?.getCurrentTime() || 0)
+        },
+      })
+    }
+
+    function addPoint(point: EnvelopePoint) {
+      // Post-destroy: public mutators are silent no-ops (matches core WaveSurfer)
+      if (ctx.scope.disposed) return
+      if (!point.id) point.id = randomId()
+
+      // Insert the point in the correct position to keep the array sorted
+      const index = points.findLastIndex((p) => p.time < point.time)
+      points.splice(index + 1, 0, point)
+
+      emitPoints()
+
+      // Add the point to the polyline if the duration is available
+      const duration = ctx.wavesurfer?.getDuration()
+      if (duration) {
+        addPolyPoint(point, duration)
+      }
+    }
+
+    function removePoint(point: EnvelopePoint) {
+      // Post-destroy: public mutators are silent no-ops (matches core WaveSurfer)
+      if (ctx.scope.disposed) return
+      const index = points.indexOf(point)
+      if (index > -1) {
+        points.splice(index, 1)
+        polyline?.removePolyPoint(point)
+        emitPoints()
+      }
+    }
+
+    function getPoints(): EnvelopePoint[] {
+      return points
+    }
+
+    function setPoints(newPoints: EnvelopePoint[]) {
+      // getPoints() returns the live array, which removePoint mutates.
+      const replacement = newPoints.slice()
+      points.slice().forEach((point) => removePoint(point))
+      replacement.forEach((point) => addPoint(point))
+    }
+
+    function getCurrentVolume(): number {
+      return volume
+    }
+
+    function setVolume(floatValue: number) {
+      // Post-destroy: public mutators are silent no-ops (matches core WaveSurfer)
+      if (ctx.scope.disposed) return
+      volume = floatValue
+      ctx.wavesurfer?.setVolume(floatValue)
+    }
+
+    // Default the volume option from the live wavesurfer and apply it, then
+    // subscribe to decode/redraw/timeupdate.
+    opts.volume = opts.volume ?? ctx.wavesurfer.getVolume()
+    setVolume(opts.volume)
+
+    ctx.scope.add(
+      ctx.wavesurfer.on('decode', (duration) => {
+        initPolyline()
+
+        points.forEach((point) => {
+          addPolyPoint(point, duration)
+        })
+      }),
+    )
+
+    ctx.scope.add(
+      ctx.wavesurfer.on('redraw', () => {
+        polyline?.update()
+      }),
+    )
+
+    ctx.scope.add(
+      ctx.wavesurfer.on('timeupdate', (time) => {
+        onTimeUpdate(time)
+      }),
+    )
+
+    // No destroy() override exists anymore — teardown IS scope disposal.
+    // `polyline` must be explicitly destroyed and nulled out here so a
+    // post-destroy Api call (addPoint/removePoint/...) can't reach a
+    // torn-down Polyline instance.
+    ctx.scope.add(() => {
+      polyline?.destroy()
+      polyline = null
+    })
+
+    // "Already decoded" init path (same pattern as minimap/timeline): a plugin
+    // registered AFTER the audio has been decoded gets no 'decode' event, so
+    // build the polyline UI right away.
+    if (ctx.wavesurfer.getDecodedData()) {
+      initPolyline()
+      const duration = ctx.wavesurfer.getDuration()
+      if (duration) {
+        points.forEach((point) => {
+          addPolyPoint(point, duration)
+        })
+      }
+    }
+
+    return {
+      addPoint,
+      removePoint,
+      getPoints,
+      setPoints,
+      setVolume,
+      getCurrentVolume,
+    }
+  },
+)
 
 export default EnvelopePlugin

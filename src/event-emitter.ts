@@ -1,7 +1,7 @@
 export type GeneralEventTypes = {
   // the name of the event and the data it dispatches with
   // e.g. 'entryCreated': [count: 1]
-  [EventName: string]: unknown[] // eslint-disable-line @typescript-eslint/no-explicit-any
+  [EventName: string]: unknown[]
 }
 
 type EventListener<EventTypes extends GeneralEventTypes, EventName extends keyof EventTypes> = (
@@ -25,17 +25,18 @@ class EventEmitter<EventTypes extends GeneralEventTypes> {
     if (!this.listeners[event]) {
       this.listeners[event] = new Set()
     }
-    this.listeners[event].add(listener)
 
     if (options?.once) {
-      const unsubscribeOnce = () => {
-        this.un(event, unsubscribeOnce)
-        this.un(event, listener)
+      // Create a wrapper that removes itself after being called once
+      const onceWrapper: EventListener<EventTypes, EventName> = (...args) => {
+        this.un(event, onceWrapper)
+        listener(...args)
       }
-      this.on(event, unsubscribeOnce)
-      return unsubscribeOnce
+      this.listeners[event].add(onceWrapper)
+      return () => this.un(event, onceWrapper)
     }
 
+    this.listeners[event].add(listener)
     return () => this.un(event, listener)
   }
 

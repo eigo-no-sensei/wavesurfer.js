@@ -1,12 +1,33 @@
 # <img src="https://user-images.githubusercontent.com/381895/226091100-f5567a28-7736-4d37-8f84-e08f297b7e1a.png" alt="logo" height="60" valign="middle" /> wavesurfer.js
 
-[![npm](https://img.shields.io/npm/v/wavesurfer.js)](https://www.npmjs.com/package/wavesurfer.js) [![sponsor](https://img.shields.io/badge/sponsor_us-🤍-%23B14586)](https://github.com/sponsors/katspaugh)
+[![npm](https://img.shields.io/npm/v/wavesurfer.js)](https://www.npmjs.com/package/wavesurfer.js) [![sponsor](https://img.shields.io/badge/sponsor_us-🤍-%23B14586)](https://github.com/sponsors/katspaugh) [![DigitalOcean](https://img.shields.io/badge/-DigitalOcean-555?&logo=DigitalOcean)](https://m.do.co/c/b2fb57f5cf9a)
 
 **Wavesurfer.js** is an interactive waveform rendering and audio playback library, perfect for web applications. It leverages modern web technologies to provide a robust and visually engaging audio experience.
 
 <img width="626" alt="waveform screenshot" src="https://github.com/katspaugh/wavesurfer.js/assets/381895/05f03bed-800e-4fa1-b09a-82a39a1c62ce">
 
-**Gold sponsor 💖** [Closed Caption Creator](https://www.closedcaptioncreator.com)
+---
+### Gold Sponsor 💖 [Closed Caption Creator](https://www.closedcaptioncreator.com) – Professional Subtitle Editor
+
+Supported by [Neon](https://neon.com) through the Neon Open Source Program.
+
+<a href="https://neon.com">
+  <img src="https://raw.githubusercontent.com/katspaugh/wavesurfer.js/main/assets/neon-logo.svg" alt="Neon" width="160" />
+</a>
+
+---
+
+# Table of contents
+
+1. [Getting started](#getting-started)
+2. [API reference](#api-reference)
+3. [Plugins](#plugins)
+4. [Advanced / reactive API](#advanced--reactive-api)
+5. [CSS styling](#css-styling)
+6. [Frequent questions](#questions)
+7. [Development](#development)
+8. [Tests](#tests)
+9. [Feedback](#feedback)
 
 ## Getting started
 
@@ -21,10 +42,10 @@ import WaveSurfer from 'wavesurfer.js'
 
 Alternatively, insert a UMD script tag which exports the library as a global `WaveSurfer` variable:
 ```html
-<script src="https://unpkg.com/wavesurfer.js@7"></script>
+<script src="https://unpkg.com/wavesurfer.js@8"></script>
 ```
 
-Create a wavesurfer instance and pass various [options](http://wavesurfer.xyz/docs/options):
+Create a wavesurfer instance and pass various [options](https://wavesurfer.xyz/docs/api/options):
 ```js
 const wavesurfer = WaveSurfer.create({
   container: '#waveform',
@@ -41,20 +62,24 @@ import Regions from 'wavesurfer.js/dist/plugins/regions.esm.js'
 
 Or as a script tag that will export `WaveSurfer.Regions`:
 ```html
-<script src="https://unpkg.com/wavesurfer.js@7/dist/plugins/regions.min.js"></script>
+<script src="https://unpkg.com/wavesurfer.js@8/dist/plugins/regions.min.js"></script>
 ```
 
 TypeScript types are included in the package, so there's no need to install `@types/wavesurfer.js`.
 
 See more [examples](https://wavesurfer.xyz/examples).
 
+## Documentation
+
+See the [wavesurfer.js guide](https://wavesurfer.xyz/docs/) on our website for beginner-friendly, practical documentation covering common use cases, plugins, framework integration, and troubleshooting.
+
 ## API reference
 
-See the wavesurfer.js documentation on our website:
+The full generated API reference lives at [wavesurfer.xyz/docs/api](https://wavesurfer.xyz/docs/api/):
 
- * [methods](https://wavesurfer.xyz/docs/methods)
- * [options](http://wavesurfer.xyz/docs/options)
- * [events](http://wavesurfer.xyz/docs/events)
+ * [methods](https://wavesurfer.xyz/docs/api/methods)
+ * [options](https://wavesurfer.xyz/docs/api/options)
+ * [events](https://wavesurfer.xyz/docs/api/events)
 
 ## Plugins
 
@@ -67,6 +92,55 @@ We maintain a number of official plugins that add various extra features:
  * [Record](https://wavesurfer.xyz/examples/?record.js) – records audio from the microphone and renders a waveform
  * [Spectrogram](https://wavesurfer.xyz/examples/?spectrogram.js) – visualization of an audio frequency spectrum (written by @akreal)
  * [Hover](https://wavesurfer.xyz/examples/?hover.js) – shows a vertical line and timestmap on waveform hover
+
+## Advanced / reactive API
+
+Beyond the imperative `wavesurfer.on(...)` events, v8 exposes a small reactive
+surface for apps that want to read state instead of tracking it themselves:
+
+```js
+const state = wavesurfer.getState()
+
+state.isPlaying.subscribe((playing) => console.log('playing:', playing))
+console.log(state.loadPhase.value) // 'idle' | 'fetching' | 'decoding' | 'ready' | 'error'
+
+const { startTime, endTime } = wavesurfer.getRenderer().getVisibleRange().value
+```
+
+`getState()` returns read-only [`Signal`](https://wavesurfer.xyz/docs/) objects
+(`.value` to read, `.subscribe(fn)` to watch) for things like `currentTime`,
+`isPlaying`, `volume`, `muted`, `loadPhase` and `scrollPosition`.
+`getRenderer().getVisibleRange()` is a derived signal with the currently visible
+`{startTime, endTime}` of the viewport, useful for plugins that need to sync to
+what's on screen (e.g. a custom minimap or timeline).
+
+If you're writing a plugin, `WaveSurfer.definePlugin(name, (ctx, options) => api)`
+is an alternative to subclassing `BasePlugin`: `ctx` gives you `{ wavesurfer, scope, state, emit }`,
+and anything you register on `ctx.scope` (listeners, timers, child scopes) is torn
+down automatically on `destroy()` — no manual cleanup array required.
+
+```js
+import WaveSurfer from 'wavesurfer.js'
+
+const MyPlugin = WaveSurfer.definePlugin('MyPlugin', (ctx, options) => {
+  ctx.scope.listen(ctx.wavesurfer.getWrapper(), 'click', () => ctx.emit('my-event'))
+  return { doSomething: () => {} }
+})
+```
+
+The [Spectrogram plugin](https://wavesurfer.xyz/examples/?spectrogram.js) accepts
+a `rendering: 'windowed'` option for very long audio files: it renders only the
+visible time range and evicts off-screen segments, instead of computing the
+whole file's frequency data up front.
+
+```js
+SpectrogramPlugin.create({ rendering: 'windowed', /* ...other options */ })
+```
+
+This replaces the standalone `WindowedSpectrogramPlugin` (`spectrogram-windowed.js`),
+which is now deprecated in favor of the merged option above — it's kept working
+as a thin backward-compatible shim, but new code should use `SpectrogramPlugin`
+directly.
 
 ## CSS styling
 
@@ -101,7 +175,7 @@ However, please keep in mind that this forum is dedicated to wavesurfer-specific
 
 <details>
   <summary>Does wavesurfer support large files?</summary>
-  Since wavesurfer decodes audio entirely in the browser using Web Audio, large clips may fail to decode due to memory constraints. We recommend using pre-decoded peaks for large files (see <a href="https://wavesurfer.xyz/examples/?predecoded.js">this example</a>). You can use a tool like <a href="https://github.com/bbc/audiowaveform">bbc/audiowaveform</a> to generate peaks.
+  Since wavesurfer decodes audio entirely in the browser using Web Audio, large clips may fail to decode due to memory constraints. We recommend using pre-decoded peaks for large files (see <a href="https://wavesurfer.xyz/examples/?predecoded.js">this example</a>). You can use a tool like <a href="https://codeberg.org/chrisn/audiowaveform">audiowaveform</a> to generate peaks.
 </details>
 
 <details>
@@ -120,50 +194,11 @@ However, please keep in mind that this forum is dedicated to wavesurfer-specific
 Generally, wavesurfer.js doesn't aim to be a wrapper for all things Web Audio. It's just a player with a waveform visualization. It does allow connecting itself to a Web Audio graph by exporting its audio element (see <a href="https://wavesurfer.xyz/examples/?4436ec40a2ab943243755e659ae32196">this example</a>) but nothign more than that. Please don't expect wavesurfer to be able to cut, add effects, or process your audio in any way.
 </details>
 
-## v7 – a new TypeScript version
-
-Wavesurfer.js v7 is a TypeScript rewrite of wavesurfer.js that brings several improvements:
-
- * Typed API for better development experience
- * Enhanced decoding and rendering performance
- * New and improved plugins
-
-### Upgrading from v6
-
-Most options, events, and methods are similar to those in previous versions.
-
-### Notable differences
- * HTML audio playback by default (used to be an opt-in via `backend: "MediaElement"`)
- * The Markers plugin is removed – you should use the Regions plugin with just a `startTime`.
- * No Microphone plugin – superseded by the new Record plugin with more features.
- * The Cursor plugin is replaced by the Hover plugin.
-
-### Removed options
- * `audioContext`, `closeAudioContext`, `audioScriptProcessor`
- * `autoCenterImmediately` – `autoCenter` is now always immediate unless the audio is playing
- * `backgroundColor`, `hideCursor` – this can be easily set via CSS
- * `mediaType` – you should instead pass an entire media element in the `media` option. [Example](https://wavesurfer.xyz/examples/?video.js).
- * `partialRender` – done by default
- * `pixelRatio` – `window.devicePixelRatio` is used by default
- * `renderer` – there's just one renderer for now, so no need for this option
- * `responsive` – responsiveness is enabled by default
- * `scrollParent` – the container will scroll if `minPxPerSec` is set to a higher value
- * `skipLength` – there's no `skipForward` and `skipBackward` methods anymore
- * `splitChannelsOptions` – you should now use `splitChannels` to pass the channel options. Pass `height: 0` to hide a channel. See [this example](https://wavesurfer.xyz/examples/?split-channels.js).
- * `drawingContextAttributes`, `maxCanvasWidth`, `forceDecode` – removed to reduce code complexity
- * `xhr` - please use `fetchParams` instead
- * `barMinHeight` - the minimum bar height is now 1 pixel by default
-
-### Removed methods
- * `getFilters`, `setFilter` – see the [Web Audio example](https://wavesurfer.xyz/examples/?webaudio.js)
- * `drawBuffer` – to redraw the waveform, use `setOptions` instead and pass new rendering options
- * `cancelAjax` – you can pass an [AbortSignal](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) in `fetchParams`
- * `skipForward`, `skipBackward`, `setPlayEnd` – can be implemented using `setTime(time)`
- * `exportPCM` is replaced with `exportPeaks` which returns arrays of floats
- * `toggleMute` is now called `setMuted(true | false)`
- * `setHeight`, `setWaveColor`, `setCursorColor`, etc. – use `setOptions` with the corresponding params instead. E.g., `wavesurfer.setOptions({ height: 300, waveColor: '#abc' })`
-
-See the complete [documentation of the new API](http://wavesurfer.xyz/docs).
+<details>
+  <summary>Why does my waveform look asymmetrical?</summary>
+  By default, wavesurfer.js renders stereo audio as a single waveform, with the left channel on the top half and the right channel on the bottom half. If your audio has hard-panned sounds, this will result in an asymmetrical waveform.
+  To render each channel separately, use the <code>splitChannels</code> option.
+</details>
 
 ## Development
 

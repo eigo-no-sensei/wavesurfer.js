@@ -11,12 +11,14 @@ function renderNode(tagName: string, content: TreeNode): HTMLElement | SVGElemen
     : (document.createElement(tagName) as HTMLElement)
 
   for (const [key, value] of Object.entries(content)) {
-    if (key === 'children') {
-      for (const [key, value] of Object.entries(content)) {
-        if (typeof value === 'string') {
-          element.appendChild(document.createTextNode(value))
+    if (key === 'children' && value) {
+      for (const [childTag, childValue] of Object.entries(value as TreeNode)) {
+        if (childValue instanceof Node) {
+          element.appendChild(childValue)
+        } else if (typeof childValue === 'string') {
+          element.appendChild(document.createTextNode(childValue))
         } else {
-          element.appendChild(renderNode(key, value as TreeNode))
+          element.appendChild(renderNode(childTag, childValue as TreeNode))
         }
       }
     } else if (key === 'style') {
@@ -37,6 +39,29 @@ export function createElement(tagName: string, content?: TreeNode, container?: N
   const el = renderNode(tagName, content || {})
   container?.appendChild(el)
   return el
+}
+
+/**
+ * Check if a value is an HTML element, including elements from other realms
+ * (e.g. an iframe), for which `instanceof HTMLElement` returns false.
+ *
+ * The cross-realm fallback duck-types against the core element traits
+ * instead of accepting any `{nodeType: 1, style: object}` bag: it also
+ * requires a string nodeName, the HTML namespace (rejecting SVG elements),
+ * a non-null style object, and a callable appendChild.
+ */
+export function isHTMLElement(value: unknown): value is HTMLElement {
+  if (value instanceof HTMLElement) return true
+  if (typeof value !== 'object' || value === null) return false
+  const element = value as HTMLElement
+  return (
+    element.nodeType === Node.ELEMENT_NODE &&
+    typeof element.nodeName === 'string' &&
+    element.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
+    typeof element.style === 'object' &&
+    element.style !== null &&
+    typeof element.appendChild === 'function'
+  )
 }
 
 export default createElement

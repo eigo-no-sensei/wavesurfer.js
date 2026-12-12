@@ -394,6 +394,23 @@ describe('WaveSurfer options tests', () => {
     })
   })
 
+  it('should not create an extra canvas when using bars with normalize', (done) => {
+    cy.window().then((win) => {
+      const wavesurfer = win.WaveSurfer.create({
+        container: id,
+        url: '../../examples/audio/demo.wav',
+        barWidth: 2,
+        normalize: true,
+      })
+
+      wrapReady(wavesurfer).then(() => {
+        const canvases = wavesurfer.getWrapper().querySelectorAll('canvas')
+        expect(canvases.length).to.equal(2)
+        done()
+      })
+    })
+  })
+
   it('should use height', (done) => {
     cy.window().then((win) => {
       const wavesurfer = win.WaveSurfer.create({
@@ -594,6 +611,33 @@ describe('WaveSurfer options tests', () => {
 
       wavesurfer.once('finish', () => {
         done()
+      })
+    })
+  })
+
+  it('should stay at the paused position when pausing a Web Audio range playback', (done) => {
+    cy.window().then((win) => {
+      const wavesurfer = win.WaveSurfer.create({
+        container: id,
+        url: '../../examples/audio/demo.wav',
+        backend: 'WebAudio',
+      })
+
+      wrapReady(wavesurfer).then(() => {
+        wavesurfer.play(0, 10)
+
+        setTimeout(() => {
+          wavesurfer.pause()
+          const pausedAt = wavesurfer.getCurrentTime()
+          expect(pausedAt).to.be.lessThan(5)
+
+          // Pausing stops the buffer node, which fires 'ended' asynchronously --
+          // the cancelled stop must not move the playhead to the end of the range
+          setTimeout(() => {
+            expect(wavesurfer.getCurrentTime()).to.equal(pausedAt)
+            done()
+          }, 200)
+        }, 500)
       })
     })
   })

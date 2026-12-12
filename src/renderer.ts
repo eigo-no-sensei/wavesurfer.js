@@ -1,21 +1,26 @@
-import { makeDraggable } from './draggable.js'
-import EventEmitter from './event-emitter.js'
+import { isHTMLElement } from './dom.js'
+import * as utils from './renderer-utils.js'
 import type { WaveSurferOptions } from './wavesurfer.js'
+import { createDragStream, type DragEvent } from './reactive/drag-stream.js'
+import { createScrollStream, type ScrollPercentages, type ScrollStream } from './reactive/scroll-stream.js'
+import { computed, effect, signal, type ComputedSignal, type Signal } from './reactive/store.js'
+import { Scope } from './scope.js'
 
-type RendererEvents = {
-  click: [relativeX: number, relativeY: number]
-  dblclick: [relativeX: number, relativeY: number]
-  drag: [relativeX: number]
-  dragstart: [relativeX: number]
-  dragend: [relativeX: number]
-  scroll: [relativeStart: number, relativeEnd: number, scrollLeft: number, scrollRight: number]
-  render: []
-  rendered: []
-}
+type ChannelData = utils.ChannelData
 
-class Renderer extends EventEmitter<RendererEvents> {
-  private static MAX_CANVAS_WIDTH = 8000
-  private static MAX_NODES = 10
+/** A pointer hit on the waveform, in wrapper-relative [0..1] coordinates. */
+export type RendererPointerHit = { relativeX: number; relativeY: number }
+
+/** One step of a drag gesture on the waveform. */
+export type RendererDragEvent = { type: 'start' | 'move' | 'end'; relativeX: number }
+
+const SMOOTH_SCROLL_FPS = 60
+const SMOOTH_SCROLL_MAX_DELTA = 10
+const LOW_ZOOM_PIXELS_PER_SECOND_THRESHOLD = SMOOTH_SCROLL_MAX_DELTA * SMOOTH_SCROLL_FPS
+const DRAG_EDGE_SIZE = 50
+const DRAG_MAX_SCROLL_SPEED = 30
+
+class Renderer {
   private options: WaveSurferOptions
   private parent: HTMLElement
   private container: HTMLElement
@@ -24,19 +29,63 @@ class Renderer extends EventEmitter<RendererEvents> {
   private canvasWrapper: HTMLElement
   private progressWrapper: HTMLElement
   private cursor: HTMLElement
-  private timeouts: Array<() => void> = []
-  private isScrollable = false
+  // A signal (not a plain field) because visibleRange's auto-tracked computed
+  // reads it: a scrollable transition (fit-to-width -> zoomed, or back) must
+  // trigger a recompute even when nothing else changed that render -- e.g.
+  // zoom() on the same audio leaves audioDuration untouched (Object.is
+  // no-op), so a plain field here left visibleRange (and the lazy-render
+  // effect subscribed to it) frozen with the dependency set collected on the
+  // non-scrollable early-return branch.
+  private isScrollable = signal(false)
   private audioData: AudioBuffer | null = null
-  private resizeObserver: ResizeObserver | null = null
   private lastContainerWidth = 0
   private isDragging = false
-  private subscriptions: (() => void)[] = []
-  private unsubscribeOnScroll: (() => void)[] = []
+  private lastProgress: number | undefined
+  private dragClientX: number | null = null
+  private edgeScope: Scope | null = null
+  private scope = new Scope()
+  // Recreated (disposed + replaced) at the top of render()/reRender(), exactly
+  // where `unsubscribeOnScroll.forEach(...); unsubscribeOnScroll = []` used to run.
+  private scrollRenderScope = this.scope.child()
+  // Recreated at the top of render() only, matching the original
+  // `timeouts.forEach(clear); timeouts = []` there. Each pending delay()
+  // registers its cancellation on the delayScope current at call time, so
+  // both the next render() pass and destroy() can cancel it.
+  private delayScope = this.scope.child()
+  // Child of this.scope, created fresh in initDrag() and disposed+cleared in
+  // disposeDrag(). Scoping the drag stream + its effect to their own child
+  // (instead of registering their disposers straight onto this.scope) means
+  // repeated setOptions({dragToSeek}) toggles dispose exactly what the last
+  // initDrag() added -- a disposed child detaches itself from its parent, so
+  // this.scope never accumulates stale disposers across toggles.
+  private dragScope: Scope | null = null
+  private dragStream: { signal: Signal<DragEvent | null>; cleanup: () => void } | null = null
+  private scrollStream: ScrollStream | null = null
+  private containerInlinePadding = 0
+  private audioDuration = signal(0)
+  private visibleRange: ComputedSignal<{ startTime: number; endTime: number }>
+
+  // Reactive surface (writables stay private; the public accessors below
+  // expose them read-only). This is Renderer's only outward communication
+  // channel: WaveSurfer's initRendererEvents() is the single bridge that
+  // translates these signals into public WaveSurferEvents. Pointer/drag
+  // signals always set a FRESH object per event, so signal.set()'s Object.is
+  // dedup can never swallow two identical consecutive gestures (e.g. two
+  // clicks at the same spot).
+  private _clickSignal = signal<RendererPointerHit | null>(null)
+  private _dblclickSignal = signal<RendererPointerHit | null>(null)
+  private _dragEventsSignal = signal<RendererDragEvent | null>(null)
+  // Monotonic counters, incremented exactly where the old 'render' /
+  // 'rendered' / 'resize' events were emitted (renderedEpoch keeps the
+  // async Promise.resolve().then timing).
+  private _renderEpoch = signal(0)
+  private _renderedEpoch = signal(0)
+  private _resizeEpoch = signal(0)
+  // Captured from scrollStream at creation so getScrollSignals() stays valid
+  // (the signals simply go quiet) even after destroy() nulls scrollStream.
+  private scrollSignals!: { percentages: Signal<ScrollPercentages>; bounds: Signal<{ left: number; right: number }> }
 
   constructor(options: WaveSurferOptions, audioElement?: HTMLElement) {
-    super()
-
-    this.subscriptions = []
     this.options = options
 
     const parent = this.parentFromOptionsContainer(options.container)
@@ -50,19 +99,38 @@ class Renderer extends EventEmitter<RendererEvents> {
     this.canvasWrapper = shadow.querySelector('.canvases') as HTMLElement
     this.progressWrapper = shadow.querySelector('.progress') as HTMLElement
     this.cursor = shadow.querySelector('.cursor') as HTMLElement
+    this.calculateInlinePadding()
 
     if (audioElement) {
       shadow.appendChild(audioElement)
     }
 
+    // initEvents() creates this.scrollStream, so visibleRange must be built
+    // after it.
     this.initEvents()
+
+    // Auto-tracked (no explicit dependency array): the early-return branch
+    // reads only isScrollable + audioDuration, and a later transition to
+    // scrollable re-collects the scrollStream.percentages dependency on the
+    // recompute the isScrollable signal itself triggers. destroy() is
+    // terminal (the instance is not reused), so the computed's disposal is
+    // simply registered on this.scope.
+    this.visibleRange = computed(() => {
+      const duration = this.audioDuration.value
+      if (!this.isScrollable.value || duration === 0 || !this.scrollStream) {
+        return { startTime: 0, endTime: duration }
+      }
+      const { startX, endX } = this.scrollStream.percentages.value
+      return { startTime: startX * duration, endTime: endX * duration }
+    })
+    this.scope.add(() => this.visibleRange.dispose())
   }
 
   private parentFromOptionsContainer(container: WaveSurferOptions['container']) {
     let parent
     if (typeof container === 'string') {
       parent = document.querySelector(container) satisfies HTMLElement | null
-    } else if (container instanceof HTMLElement) {
+    } else if (isHTMLElement(container)) {
       parent = container
     }
 
@@ -73,103 +141,176 @@ class Renderer extends EventEmitter<RendererEvents> {
     return parent
   }
 
-  private initEvents() {
-    const getClickPosition = (e: MouseEvent): [number, number] => {
-      const rect = this.wrapper.getBoundingClientRect()
-      const x = e.clientX - rect.left
-      const y = e.clientY - rect.top
-      const relativeX = x / rect.width
-      const relativeY = y / rect.height
-      return [relativeX, relativeY]
-    }
+  private onClickWrapper = (e: MouseEvent) => {
+    const rect = this.wrapper.getBoundingClientRect()
+    const [x, y] = utils.getRelativePointerPosition(rect, e.clientX, e.clientY)
+    this._clickSignal.set({ relativeX: x, relativeY: y })
+  }
 
+  private onDblClickWrapper = (e: MouseEvent) => {
+    const rect = this.wrapper.getBoundingClientRect()
+    const [x, y] = utils.getRelativePointerPosition(rect, e.clientX, e.clientY)
+    this._dblclickSignal.set({ relativeX: x, relativeY: y })
+  }
+
+  private initEvents() {
     // Add a click listener
-    this.wrapper.addEventListener('click', (e) => {
-      const [x, y] = getClickPosition(e)
-      this.emit('click', x, y)
-    })
+    this.scope.listen(this.wrapper, 'click', this.onClickWrapper as EventListener)
 
     // Add a double click listener
-    this.wrapper.addEventListener('dblclick', (e) => {
-      const [x, y] = getClickPosition(e)
-      this.emit('dblclick', x, y)
-    })
+    this.scope.listen(this.wrapper, 'dblclick', this.onDblClickWrapper as EventListener)
 
     // Drag
     if (this.options.dragToSeek === true || typeof this.options.dragToSeek === 'object') {
       this.initDrag()
     }
 
-    // Add a scroll listener
-    this.scrollContainer.addEventListener('scroll', () => {
-      const { scrollLeft, scrollWidth, clientWidth } = this.scrollContainer
-      const startX = scrollLeft / scrollWidth
-      const endX = (scrollLeft + clientWidth) / scrollWidth
-      this.emit('scroll', startX, endX, scrollLeft, scrollLeft + clientWidth)
+    // Add a scroll listener using reactive stream. Consumers (the WaveSurfer
+    // bridge) subscribe to the stream's signals directly via
+    // getScrollSignals() -- no re-emit happens here.
+    this.scrollStream = createScrollStream(this.scrollContainer)
+    this.scrollSignals = { percentages: this.scrollStream.percentages, bounds: this.scrollStream.bounds }
+    this.scope.add(() => {
+      this.scrollStream?.cleanup()
+      this.scrollStream = null
     })
 
     // Re-render the waveform on container resize
     if (typeof ResizeObserver === 'function') {
       const delay = this.createDelay(100)
-      this.resizeObserver = new ResizeObserver(() => {
+      // The observer itself is scope-owned (createResizeObserver registers its
+      // own disconnect on this.scope) -- no need to keep a field reference to
+      // it here; nothing in this class ever read one.
+      this.scope.createResizeObserver(this.scrollContainer, () => {
         delay()
           .then(() => this.onContainerResize())
           .catch(() => undefined)
       })
-      this.resizeObserver.observe(this.scrollContainer)
     }
   }
 
   private onContainerResize() {
+    // A container resize changes the scrollContainer's clientWidth (and
+    // potentially scrollWidth) without dispatching a 'scroll' event -- refresh
+    // unconditionally, even when the early-return below skips a full
+    // re-render, so visibleRange never reports stale metrics.
+    this.scrollStream?.refresh()
     const width = this.parent.clientWidth
+    this.calculateInlinePadding()
     if (width === this.lastContainerWidth && this.options.height !== 'auto') return
     this.lastContainerWidth = width
     this.reRender()
+    this._resizeEpoch.update((n) => n + 1)
   }
 
   private initDrag() {
-    this.subscriptions.push(
-      makeDraggable(
-        this.wrapper,
-        // On drag
-        (_, __, x) => {
-          this.emit('drag', Math.max(0, Math.min(1, x / this.wrapper.getBoundingClientRect().width)))
-        },
-        // On start drag
-        (x) => {
-          this.isDragging = true
-          this.emit('dragstart', Math.max(0, Math.min(1, x / this.wrapper.getBoundingClientRect().width)))
-        },
-        // On end drag
-        (x) => {
-          this.isDragging = false
-          this.emit('dragend', Math.max(0, Math.min(1, x / this.wrapper.getBoundingClientRect().width)))
-        },
-      ),
-    )
+    // Don't initialize drag if it's already set up
+    if (this.dragStream) return
+
+    const dragScope = this.scope.child()
+    this.dragScope = dragScope
+
+    this.dragStream = createDragStream(this.wrapper)
+    dragScope.add(() => {
+      this.dragStream?.cleanup()
+      this.dragStream = null
+    })
+
+    const unsubscribeDrag = effect(() => {
+      const drag = this.dragStream!.signal.value
+      if (!drag) return
+
+      const rect = this.wrapper.getBoundingClientRect()
+      const width = rect.width
+      let relX = utils.clampToUnit(drag.x / width)
+
+      if (drag.clientX !== undefined) {
+        // The wrapper moves while auto-scrolling, so use the live pointer position
+        relX = utils.clampToUnit((drag.clientX - rect.left) / width)
+      }
+
+      if (drag.type === 'start') {
+        this.isDragging = true
+        this.startEdgeScroll(dragScope)
+        this._dragEventsSignal.set({ type: 'start', relativeX: relX })
+      } else if (drag.type === 'move') {
+        this._dragEventsSignal.set({ type: 'move', relativeX: relX })
+      } else if (drag.type === 'end') {
+        this.isDragging = false
+        this.stopEdgeScroll()
+        this._dragEventsSignal.set({ type: 'end', relativeX: relX })
+      }
+
+      if (this.isDragging && drag.clientX !== undefined) this.dragClientX = drag.clientX
+    }, [this.dragStream.signal])
+
+    dragScope.add(unsubscribeDrag)
   }
 
-  private getHeight(
-    optionsHeight?: WaveSurferOptions['height'],
-    optionsSplitChannel?: WaveSurferOptions['splitChannels'],
-  ): number {
-    const defaultHeight = 128
-    const numberOfChannels = this.audioData?.numberOfChannels || 1
-    if (optionsHeight == null) return defaultHeight
-    if (!isNaN(Number(optionsHeight))) return Number(optionsHeight)
-    if (optionsHeight === 'auto') {
-      const height = this.parent.clientHeight || defaultHeight
-      if (optionsSplitChannel?.every((channel) => !channel.overlay)) return height / numberOfChannels
-      return height
+  /**
+   * Tears down the drag stream + its effect by disposing their child scope
+   * (see dragScope above), then clears the field so the next initDrag()
+   * starts from a clean, freshly-created child of the current this.scope.
+   * Safe to call when drag was never initialized (dragScope is null, or
+   * already disposed from a prior destroy()) -- Scope#dispose() is a no-op
+   * the second time.
+   */
+  private disposeDrag() {
+    this.stopEdgeScroll()
+    this.isDragging = false
+    this.dragScope?.dispose()
+    this.dragScope = null
+  }
+
+  private startEdgeScroll(parent: Scope) {
+    this.stopEdgeScroll()
+    const edgeScope = parent.child()
+    this.edgeScope = edgeScope
+    const tick = () => {
+      const clientX = this.dragClientX
+      if (clientX !== null && this.options.autoScroll) {
+        const container = this.scrollContainer
+        const box = container.getBoundingClientRect()
+        const edge = Math.min(DRAG_EDGE_SIZE, box.width / 2)
+        let speed = 0
+        if (clientX < box.left + edge) {
+          speed = -Math.min(1, (box.left + edge - clientX) / edge)
+        } else if (clientX > box.right - edge) {
+          speed = Math.min(1, (clientX - (box.right - edge)) / edge)
+        }
+        if (speed !== 0) {
+          const before = container.scrollLeft
+          container.scrollLeft += speed * DRAG_MAX_SCROLL_SPEED
+          if (container.scrollLeft !== before) {
+            const rect = this.wrapper.getBoundingClientRect()
+            const relX = utils.clampToUnit((clientX - rect.left) / rect.width)
+            this._dragEventsSignal.set({ type: 'move', relativeX: relX })
+          }
+        }
+      }
+      edgeScope.raf(tick)
     }
-    return defaultHeight
+    edgeScope.raf(tick)
+  }
+
+  private stopEdgeScroll() {
+    this.edgeScope?.dispose()
+    this.edgeScope = null
+    this.dragClientX = null
+  }
+
+  private calculateInlinePadding(): void {
+    const { paddingLeft, paddingRight } = getComputedStyle(this.scrollContainer)
+    const padding = parseFloat(paddingLeft) + parseFloat(paddingRight)
+    this.containerInlinePadding = Number.isNaN(padding) ? 0 : padding
   }
 
   private initHtml(): [HTMLElement, ShadowRoot] {
     const div = document.createElement('div')
     const shadow = div.attachShadow({ mode: 'open' })
 
-    const cspNonce = this.options.cspNonce && typeof this.options.cspNonce === 'string' ? this.options.cspNonce.replace(/"/g, '') : '';
+    const cspNonce =
+      this.options.cspNonce && typeof this.options.cspNonce === 'string' ? this.options.cspNonce.replace(/"/g, '') : ''
 
     shadow.innerHTML = `
       <style${cspNonce ? ` nonce="${cspNonce}"` : ''}>
@@ -201,10 +342,14 @@ class Renderer extends EventEmitter<RendererEvents> {
           z-index: 2;
         }
         :host .canvases {
-          min-height: ${this.getHeight(this.options.height, this.options.splitChannels)}px;
+          pointer-events: none;
         }
         :host .canvases > div {
           position: relative;
+        }
+        /* Keep clipping local to each canvas: a waveform-wide clip can disappear at high zoom. */
+        :host .canvases canvas {
+          clip-path: inset(0 0 0 clamp(0px, calc(var(--waveform-width) * var(--waveform-progress, 0) - var(--canvas-offset)), 100%));
         }
         :host canvas {
           display: block;
@@ -245,6 +390,10 @@ class Renderer extends EventEmitter<RendererEvents> {
       </div>
     `
 
+    // Set min-height through CSSOM so the style text stays constant and a CSP hash can allow it.
+    const canvasWrapper = shadow.querySelector('.canvases') as HTMLElement
+    canvasWrapper.style.minHeight = `${this.getHeight(this.options.height, this.options.splitChannels)}px`
+
     return [div, shadow]
   }
 
@@ -257,8 +406,10 @@ class Renderer extends EventEmitter<RendererEvents> {
       this.parent = newParent
     }
 
-    if (options.dragToSeek === true || typeof this.options.dragToSeek === 'object') {
+    if (options.dragToSeek === true || typeof options.dragToSeek === 'object') {
       this.initDrag()
+    } else {
+      this.disposeDrag()
     }
 
     this.options = options
@@ -272,7 +423,7 @@ class Renderer extends EventEmitter<RendererEvents> {
   }
 
   getWidth(): number {
-    return this.scrollContainer.clientWidth
+    return this.scrollContainer.clientWidth - this.containerInlinePadding
   }
 
   getScroll(): number {
@@ -289,114 +440,186 @@ class Renderer extends EventEmitter<RendererEvents> {
     this.setScroll(scrollStart)
   }
 
+  /**
+   * The currently visible time range, derived from scroll position and
+   * audio duration -- `{startTime: 0, endTime: duration}` when the waveform
+   * isn't scrollable. Read-only; consumers (e.g. the timeline plugin) should
+   * subscribe/effect off it rather than recomputing scroll math themselves.
+   */
+  getVisibleRange(): Signal<{ startTime: number; endTime: number }> {
+    return this.visibleRange
+  }
+
+  /**
+   * Pointer clicks on the waveform, as a read-only signal. A fresh object is
+   * set per click (initial value null before the first one), so subscribers
+   * see every click even at identical coordinates.
+   */
+  get clickSignal(): Signal<RendererPointerHit | null> {
+    return this._clickSignal
+  }
+
+  /** Double clicks on the waveform; same shape and semantics as clickSignal. */
+  get dblclickSignal(): Signal<RendererPointerHit | null> {
+    return this._dblclickSignal
+  }
+
+  /**
+   * Drag gestures on the waveform ('start' -> 'move'* -> 'end'), a fresh
+   * object per step; null before the first gesture.
+   */
+  get dragEventsSignal(): Signal<RendererDragEvent | null> {
+    return this._dragEventsSignal
+  }
+
+  /** Bumped on every render pass (the public 'redraw' event derives from it). */
+  get renderEpoch(): Signal<number> {
+    return this._renderEpoch
+  }
+
+  /** Bumped (async, microtask) when a render pass has fully drawn ('redrawcomplete'). */
+  get renderedEpoch(): Signal<number> {
+    return this._renderedEpoch
+  }
+
+  /** Bumped when a container resize triggered a re-render ('resize'). */
+  get resizeEpoch(): Signal<number> {
+    return this._resizeEpoch
+  }
+
+  /**
+   * The scroll stream's derived signals: visible range as percentages
+   * [0..1] and scroll bounds in pixels. Created with the renderer (in
+   * initEvents, during construction); after destroy() the signals still
+   * exist but go quiet.
+   */
+  getScrollSignals(): { percentages: Signal<ScrollPercentages>; bounds: Signal<{ left: number; right: number }> } {
+    return this.scrollSignals
+  }
+
   destroy() {
-    this.subscriptions.forEach((unsubscribe) => unsubscribe())
+    // Terminal: disposes the click/dblclick DOM listeners, the resize
+    // observer, the scroll/drag streams, and visibleRange (all registered on
+    // this.scope), removes the container, and releases the decoded audio
+    // reference. The instance is not usable afterwards -- create a new
+    // WaveSurfer instead of reusing a destroyed one.
+    this.scope.dispose()
+    this.audioData = null
     this.container.remove()
-    this.resizeObserver?.disconnect()
-    this.unsubscribeOnScroll?.forEach((unsubscribe) => unsubscribe())
-    this.unsubscribeOnScroll = []
   }
 
   private createDelay(delayMs = 10): () => Promise<void> {
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    let reject: (() => void) | undefined
+    let cancelTimeout: (() => void) | undefined
+    let cancelReject: (() => void) | undefined
+    let rejectFn: (() => void) | undefined
 
+    // Cancels the pending scope.timeout() (if any) and rejects its promise
+    // (if still pending). Runs both when a new delay() call supersedes the
+    // previous one and when the CURRENT delayScope is disposed (by the next
+    // render() pass or destroy()) -- registered on delayScope below so scope
+    // disposal triggers it just like the removed manual clearTimeout() did.
     const onClear = () => {
-      if (timeout) clearTimeout(timeout)
-      if (reject) reject()
+      cancelTimeout?.()
+      cancelTimeout = undefined
+      cancelReject?.()
+      cancelReject = undefined
+      if (rejectFn) {
+        rejectFn()
+        rejectFn = undefined
+      }
     }
 
-    this.timeouts.push(onClear)
-
     return () => {
-      return new Promise((resolveFn, rejectFn) => {
+      return new Promise<void>((resolve, reject) => {
+        // Cancel any pending delay from a previous call
         onClear()
-        reject = rejectFn
-        timeout = setTimeout(() => {
-          timeout = undefined
-          reject = undefined
-          resolveFn()
+        // Store reject function for cleanup
+        rejectFn = reject
+        // Register on the CURRENT delayScope so the next render() pass and
+        // destroy() can both cancel this pending delay
+        cancelTimeout = this.delayScope.timeout(() => {
+          rejectFn = undefined
+          cancelReject?.()
+          cancelReject = undefined
+          resolve()
         }, delayMs)
+        cancelReject = this.delayScope.add(onClear)
       })
     }
   }
 
-  // Convert array of color values to linear gradient
-  private convertColorValues(color?: WaveSurferOptions['waveColor']): string | CanvasGradient {
-    if (!Array.isArray(color)) return color || ''
-    if (color.length < 2) return color[0] || ''
-
-    const canvasElement = document.createElement('canvas')
-    const ctx = canvasElement.getContext('2d') as CanvasRenderingContext2D
-    const gradientHeight = canvasElement.height * (window.devicePixelRatio || 1)
-    const gradient = ctx.createLinearGradient(0, 0, 0, gradientHeight)
-
-    const colorStopPercentage = 1 / (color.length - 1)
-    color.forEach((color, index) => {
-      const offset = index * colorStopPercentage
-      gradient.addColorStop(offset, color)
+  private getHeight(
+    optionsHeight?: WaveSurferOptions['height'],
+    optionsSplitChannel?: WaveSurferOptions['splitChannels'],
+  ): number {
+    const numberOfChannels = this.audioData?.numberOfChannels || 1
+    return utils.resolveChannelHeight({
+      optionsHeight,
+      optionsSplitChannels: optionsSplitChannel,
+      parentHeight: this.parent.clientHeight,
+      numberOfChannels,
+      defaultHeight: utils.DEFAULT_HEIGHT,
     })
-
-    return gradient
   }
 
-  private getPixelRatio() {
-    return Math.max(1, window.devicePixelRatio || 1)
+  private convertColorValues(
+    color?: WaveSurferOptions['waveColor'],
+    ctx?: CanvasRenderingContext2D,
+  ): string | CanvasGradient {
+    return utils.resolveColorValue(color, this.getPixelRatio(), ctx?.canvas.height)
+  }
+
+  private getPixelRatio(): number {
+    return utils.getPixelRatio(window.devicePixelRatio)
   }
 
   private renderBarWaveform(
-    channelData: Array<Float32Array | number[]>,
+    channelData: ChannelData,
     options: WaveSurferOptions,
     ctx: CanvasRenderingContext2D,
     vScale: number,
   ) {
-    const topChannel = channelData[0]
-    const bottomChannel = channelData[1] || channelData[0]
-    const length = topChannel.length
-
     const { width, height } = ctx.canvas
-    const halfHeight = height / 2
-    const pixelRatio = this.getPixelRatio()
+    const { halfHeight, barWidth, barRadius, barIndexScale, barSpacing, barMinHeight } = utils.calculateBarRenderConfig(
+      {
+        width,
+        height,
+        length: (channelData[0] || []).length,
+        options,
+        pixelRatio: this.getPixelRatio(),
+      },
+    )
 
-    const barWidth = options.barWidth ? options.barWidth * pixelRatio : 1
-    const barGap = options.barGap ? options.barGap * pixelRatio : options.barWidth ? barWidth / 2 : 0
-    const barRadius = options.barRadius || 0
-    const barIndexScale = width / (barWidth + barGap) / length
-
-    const rectFn = barRadius && 'roundRect' in ctx ? 'roundRect' : 'rect'
+    const segments = utils.calculateBarSegments({
+      channelData,
+      barIndexScale,
+      barSpacing,
+      barWidth,
+      halfHeight,
+      vScale,
+      canvasHeight: height,
+      barAlign: options.barAlign,
+      barMinHeight,
+    })
 
     ctx.beginPath()
 
-    let prevX = 0
-    let maxTop = 0
-    let maxBottom = 0
-    for (let i = 0; i <= length; i++) {
-      const x = Math.round(i * barIndexScale)
-
-      if (x > prevX) {
-        const topBarHeight = Math.round(maxTop * halfHeight * vScale)
-        const bottomBarHeight = Math.round(maxBottom * halfHeight * vScale)
-        const barHeight = topBarHeight + bottomBarHeight || 1
-
-        // Vertical alignment
-        let y = halfHeight - topBarHeight
-        if (options.barAlign === 'top') {
-          y = 0
-        } else if (options.barAlign === 'bottom') {
-          y = height - barHeight
-        }
-
-        ctx[rectFn](prevX * (barWidth + barGap), y, barWidth, barHeight, barRadius)
-
-        prevX = x
-        maxTop = 0
-        maxBottom = 0
+    for (const segment of segments) {
+      if (barRadius && 'roundRect' in ctx) {
+        ;(
+          ctx as CanvasRenderingContext2D & {
+            roundRect: (
+              x: number,
+              y: number,
+              width: number,
+              height: number,
+              radii?: number | DOMPointInit | DOMPointInit[],
+            ) => void
+          }
+        ).roundRect(segment.x, segment.y, segment.width, segment.height, barRadius)
+      } else {
+        ctx.rect(segment.x, segment.y, segment.width, segment.height)
       }
-
-      const magnitudeTop = Math.abs(topChannel[i] || 0)
-      const magnitudeBottom = Math.abs(bottomChannel[i] || 0)
-      if (magnitudeTop > maxTop) maxTop = magnitudeTop
-      if (magnitudeBottom > maxBottom) maxBottom = magnitudeBottom
     }
 
     ctx.fill()
@@ -404,81 +627,54 @@ class Renderer extends EventEmitter<RendererEvents> {
   }
 
   private renderLineWaveform(
-    channelData: Array<Float32Array | number[]>,
+    channelData: ChannelData,
     _options: WaveSurferOptions,
     ctx: CanvasRenderingContext2D,
     vScale: number,
   ) {
-    const drawChannel = (index: number) => {
-      const channel = channelData[index] || channelData[0]
-      const length = channel.length
-      const { height } = ctx.canvas
-      const halfHeight = height / 2
-      const hScale = ctx.canvas.width / length
-
-      ctx.moveTo(0, halfHeight)
-
-      let prevX = 0
-      let max = 0
-      for (let i = 0; i <= length; i++) {
-        const x = Math.round(i * hScale)
-
-        if (x > prevX) {
-          const h = Math.round(max * halfHeight * vScale) || 1
-          const y = halfHeight + h * (index === 0 ? -1 : 1)
-          ctx.lineTo(prevX, y)
-          prevX = x
-          max = 0
-        }
-
-        const value = Math.abs(channel[i] || 0)
-        if (value > max) max = value
-      }
-
-      ctx.lineTo(prevX, halfHeight)
-    }
+    const { width, height } = ctx.canvas
+    const paths = utils.calculateLinePaths({ channelData, width, height, vScale })
 
     ctx.beginPath()
 
-    drawChannel(0)
-    drawChannel(1)
+    for (const path of paths) {
+      if (!path.length) continue
+      ctx.moveTo(path[0].x, path[0].y)
+      for (let i = 1; i < path.length; i++) {
+        const point = path[i]
+        ctx.lineTo(point.x, point.y)
+      }
+    }
 
     ctx.fill()
     ctx.closePath()
   }
 
-  private renderWaveform(
-    channelData: Array<Float32Array | number[]>,
-    options: WaveSurferOptions,
-    ctx: CanvasRenderingContext2D,
-  ) {
-    ctx.fillStyle = this.convertColorValues(options.waveColor)
+  private renderWaveform(channelData: ChannelData, options: WaveSurferOptions, ctx: CanvasRenderingContext2D) {
+    ctx.fillStyle = this.convertColorValues(options.waveColor, ctx)
 
-    // Custom rendering function
     if (options.renderFunction) {
       options.renderFunction(channelData, ctx)
       return
     }
 
-    // Vertical scaling
-    let vScale = options.barHeight || 1
-    if (options.normalize) {
-      const max = Array.from(channelData[0]).reduce((max, value) => Math.max(max, Math.abs(value)), 0)
-      vScale = max ? 1 / max : 1
-    }
+    const vScale = utils.calculateVerticalScale({
+      channelData,
+      barHeight: options.barHeight,
+      normalize: options.normalize,
+      maxPeak: options.maxPeak,
+    })
 
-    // Render waveform as bars
-    if (options.barWidth || options.barGap || options.barAlign) {
+    if (utils.shouldRenderBars(options)) {
       this.renderBarWaveform(channelData, options, ctx, vScale)
       return
     }
 
-    // Render waveform as a polyline
     this.renderLineWaveform(channelData, options, ctx, vScale)
   }
 
   private renderSingleCanvas(
-    data: Array<Float32Array | number[]>,
+    data: ChannelData,
     options: WaveSurferOptions,
     width: number,
     height: number,
@@ -493,10 +689,10 @@ class Renderer extends EventEmitter<RendererEvents> {
     canvas.style.width = `${width}px`
     canvas.style.height = `${height}px`
     canvas.style.left = `${Math.round(offset)}px`
+    canvas.style.setProperty('--canvas-offset', `${Math.round(offset)}px`)
     canvasContainer.appendChild(canvas)
 
     const ctx = canvas.getContext('2d') as CanvasRenderingContext2D
-
     this.renderWaveform(data, options, ctx)
 
     // Draw a progress canvas
@@ -506,7 +702,10 @@ class Renderer extends EventEmitter<RendererEvents> {
       progressCtx.drawImage(canvas, 0, 0)
       // Set the composition method to draw only where the waveform is drawn
       progressCtx.globalCompositeOperation = 'source-in'
-      progressCtx.fillStyle = this.convertColorValues(options.progressColor)
+      progressCtx.fillStyle = this.convertColorValues(
+        options.progressColor as WaveSurferOptions['waveColor'],
+        progressCtx,
+      )
       // This rectangle acts as a mask thanks to the composition method
       progressCtx.fillRect(0, 0, canvas.width, canvas.height)
       progressContainer.appendChild(progressCanvas)
@@ -514,7 +713,7 @@ class Renderer extends EventEmitter<RendererEvents> {
   }
 
   private renderMultiCanvas(
-    channelData: Array<Float32Array | number[]>,
+    channelData: ChannelData,
     options: WaveSurferOptions,
     width: number,
     height: number,
@@ -525,81 +724,82 @@ class Renderer extends EventEmitter<RendererEvents> {
     const { clientWidth } = this.scrollContainer
     const totalWidth = width / pixelRatio
 
-    let singleCanvasWidth = Math.min(Renderer.MAX_CANVAS_WIDTH, clientWidth, totalWidth)
+    const plan = utils.computeCanvasPlan({ clientWidth, totalWidth, options })
     let drawnIndexes: Record<number, boolean> = {}
 
-    // Adjust width to avoid gaps between canvases when using bars
-    if (options.barWidth || options.barGap) {
-      const barWidth = options.barWidth || 0.5
-      const barGap = options.barGap || barWidth / 2
-      const totalBarWidth = barWidth + barGap
-      if (singleCanvasWidth % totalBarWidth !== 0) {
-        singleCanvasWidth = Math.floor(singleCanvasWidth / totalBarWidth) * totalBarWidth
-      }
-    }
+    // Nothing to render
+    if (plan.singleCanvasWidth === 0) return
 
     // Draw a single canvas
     const draw = (index: number) => {
-      if (index < 0 || index >= numCanvases) return
+      const slot = plan.slots[index]
+      if (!slot) return
       if (drawnIndexes[index]) return
       drawnIndexes[index] = true
-      const offset = index * singleCanvasWidth
-      const clampedWidth = Math.min(totalWidth - offset, singleCanvasWidth)
-      if (clampedWidth <= 0) return
-      const data = channelData.map((channel) => {
-        const start = Math.floor((offset / totalWidth) * channel.length)
-        const end = Math.floor(((offset + clampedWidth) / totalWidth) * channel.length)
-        return channel.slice(start, end)
+      // The waveform only reads its slices, so they can be views of the audio rather than copies of
+      // it (which, drawn whole, copied the entire recording on every render). A custom renderFunction
+      // may write to what it is given, so it keeps getting copies.
+      const data = utils.sliceChannelData({
+        channelData,
+        offset: slot.offset,
+        clampedWidth: slot.width,
+        totalWidth,
+        readOnly: !options.renderFunction,
       })
-      this.renderSingleCanvas(data, options, clampedWidth, height, offset, canvasContainer, progressContainer)
+      this.renderSingleCanvas(data, options, slot.width, height, slot.offset, canvasContainer, progressContainer)
     }
 
     // Clear canvases to avoid too many DOM nodes
     const clearCanvases = () => {
-      if (Object.keys(drawnIndexes).length > Renderer.MAX_NODES) {
+      if (utils.shouldClearCanvases(Object.keys(drawnIndexes).length)) {
         canvasContainer.innerHTML = ''
         progressContainer.innerHTML = ''
         drawnIndexes = {}
       }
     }
 
-    // Calculate how many canvases to render
-    const numCanvases = Math.ceil(totalWidth / singleCanvasWidth)
-
     // Render all canvases if the waveform doesn't scroll
-    if (!this.isScrollable) {
-      for (let i = 0; i < numCanvases; i++) {
+    if (!this.isScrollable.value) {
+      for (let i = 0; i < plan.numCanvases; i++) {
         draw(i)
       }
       return
     }
 
     // Lazy rendering
-    const viewPosition = this.scrollContainer.scrollLeft / totalWidth
-    const startCanvas = Math.floor(viewPosition * numCanvases)
+    const initialRange = utils.getLazyRenderRange({
+      scrollLeft: this.scrollContainer.scrollLeft,
+      clientWidth,
+      singleCanvasWidth: plan.singleCanvasWidth,
+      numCanvases: plan.numCanvases,
+    })
+    initialRange.forEach((index) => draw(index))
 
-    // Draw the canvases in the viewport first
-    draw(startCanvas - 1)
-    draw(startCanvas)
-    draw(startCanvas + 1)
-
-    // Subscribe to the scroll event to draw additional canvases
-    if (numCanvases > 1) {
-      const unsubscribe = this.on('scroll', () => {
-        const { scrollLeft } = this.scrollContainer
-        const canvasIndex = Math.floor((scrollLeft / totalWidth) * numCanvases)
+    // Subscribe to visibleRange to draw additional canvases as the user
+    // scrolls. visibleRange is the trigger; the DOM scrollLeft read below
+    // stays the source of truth for the pixel math, unchanged from before.
+    if (plan.numCanvases > 1) {
+      const unsubscribe = effect(() => {
+        // Re-read both scroll position and viewport width from the DOM per
+        // pass -- the viewport can resize between scrolls.
+        const { scrollLeft, clientWidth: viewportWidth } = this.scrollContainer
         clearCanvases()
-        draw(canvasIndex - 1)
-        draw(canvasIndex)
-        draw(canvasIndex + 1)
-      })
+        utils
+          .getLazyRenderRange({
+            scrollLeft,
+            clientWidth: viewportWidth,
+            singleCanvasWidth: plan.singleCanvasWidth,
+            numCanvases: plan.numCanvases,
+          })
+          .forEach((index) => draw(index))
+      }, [this.visibleRange])
 
-      this.unsubscribeOnScroll.push(unsubscribe)
+      this.scrollRenderScope.add(unsubscribe)
     }
   }
 
   private renderChannel(
-    channelData: Array<Float32Array | number[]>,
+    channelData: ChannelData,
     { overlay, ...options }: WaveSurferOptions & { overlay?: boolean },
     width: number,
     channelIndex: number,
@@ -618,48 +818,83 @@ class Renderer extends EventEmitter<RendererEvents> {
     const progressContainer = canvasContainer.cloneNode() as HTMLElement
     this.progressWrapper.appendChild(progressContainer)
 
+    // Normalize against the WHOLE waveform once, not per canvas slice:
+    // renderMultiCanvas hands each canvas a slice of the data, and computing
+    // the peak from a slice would scale a quiet chunk to full height --
+    // visible amplitude jumps at every canvas seam. The global peak also
+    // spans all drawn channels (not just channel 0), so a hotter second
+    // channel can no longer overflow its half of the canvas. A maxPeak of 0
+    // counts as unset, as it does in calculateVerticalScale, which would
+    // otherwise measure each slice itself.
+    if (options.normalize && !options.maxPeak) {
+      options = { ...options, maxPeak: utils.calculateGlobalPeak(channelData) }
+    }
+
     // Render the waveform
     this.renderMultiCanvas(channelData, options, width, height, canvasContainer, progressContainer)
   }
 
   async render(audioData: AudioBuffer) {
     // Clear previous timeouts
-    this.timeouts.forEach((clear) => clear())
-    this.timeouts = []
+    this.delayScope.dispose()
+    this.delayScope = this.scope.child()
+
+    // Clear scroll subscriptions from previous render
+    this.scrollRenderScope.dispose()
+    this.scrollRenderScope = this.scope.child()
 
     // Clear the canvases
     this.canvasWrapper.innerHTML = ''
     this.progressWrapper.innerHTML = ''
 
-    // Width
+    // Width. Always write the style: setOptions merges options, so a width
+    // that was once set persists until the user passes an explicit
+    // `width: undefined`/null -- which must clear the fixed width again and
+    // revert to the default fill behavior.
     if (this.options.width != null) {
       this.scrollContainer.style.width =
         typeof this.options.width === 'number' ? `${this.options.width}px` : this.options.width
+    } else {
+      this.scrollContainer.style.width = ''
     }
 
     // Determine the width of the waveform
     const pixelRatio = this.getPixelRatio()
-    const parentWidth = this.scrollContainer.clientWidth
-    const scrollWidth = Math.ceil(audioData.duration * (this.options.minPxPerSec || 0))
+    const parentWidth = this.scrollContainer.clientWidth - this.containerInlinePadding
+    const { scrollWidth, isScrollable, useParentWidth, width } = utils.calculateWaveformLayout({
+      duration: audioData.duration,
+      minPxPerSec: this.options.minPxPerSec || 0,
+      parentWidth,
+      fillParent: this.options.fillParent,
+      pixelRatio,
+    })
 
     // Whether the container should scroll
-    this.isScrollable = scrollWidth > parentWidth
-    const useParentWidth = this.options.fillParent && !this.isScrollable
-    // Width of the waveform in pixels
-    const width = (useParentWidth ? parentWidth : scrollWidth) * pixelRatio
+    this.isScrollable.set(isScrollable)
 
     // Set the width of the wrapper
     this.wrapper.style.width = useParentWidth ? '100%' : `${scrollWidth}px`
+    this.canvasWrapper.style.setProperty('--waveform-width', `${width / pixelRatio}px`)
 
     // Set additional styles
-    this.scrollContainer.style.overflowX = this.isScrollable ? 'auto' : 'hidden'
+    this.scrollContainer.style.overflowX = this.isScrollable.value ? 'auto' : 'hidden'
     this.scrollContainer.classList.toggle('noScrollbar', !!this.options.hideScrollbar)
     this.cursor.style.backgroundColor = `${this.options.cursorColor || this.options.progressColor}`
     this.cursor.style.width = `${this.options.cursorWidth}px`
 
-    this.audioData = audioData
+    // Layout is now settled (wrapper width + scrollContainer overflow both
+    // just set above): re-read the DOM's actual scroll metrics into
+    // scrollStream so visibleRange (and any other percentages/bounds
+    // consumer) reflects reality immediately, instead of staying pinned to
+    // whatever scrollWidth/clientWidth existed when the stream was created
+    // (construction time, or the previous render's layout) until the next
+    // 'scroll' DOM event happens to fire.
+    this.scrollStream?.refresh()
 
-    this.emit('render')
+    this.audioData = audioData
+    this.audioDuration.set(audioData.duration)
+
+    this._renderEpoch.update((n) => n + 1)
 
     // Render the waveform
     if (this.options.splitChannels) {
@@ -675,13 +910,14 @@ class Renderer extends EventEmitter<RendererEvents> {
       this.renderChannel(channels, this.options, width, 0)
     }
 
-    // Must be emitted asynchronously for backward compatibility
-    Promise.resolve().then(() => this.emit('rendered'))
+    // Must be bumped asynchronously for backward compatibility (the public
+    // 'redrawcomplete' event derives from this epoch)
+    Promise.resolve().then(() => this._renderedEpoch.update((n) => n + 1))
   }
 
   reRender() {
-    this.unsubscribeOnScroll.forEach((unsubscribe) => unsubscribe())
-    this.unsubscribeOnScroll = []
+    this.scrollRenderScope.dispose()
+    this.scrollRenderScope = this.scope.child()
 
     // Return if the waveform has not been rendered yet
     if (!this.audioData) return
@@ -694,14 +930,11 @@ class Renderer extends EventEmitter<RendererEvents> {
     this.render(this.audioData)
 
     // Adjust the scroll position so that the cursor stays in the same place
-    if (this.isScrollable && scrollWidth !== this.scrollContainer.scrollWidth) {
+    if (!this.isScrollable.value && this.scrollContainer.scrollLeft) {
+      this.scrollContainer.scrollLeft = 0
+    } else if (this.isScrollable.value && scrollWidth !== this.scrollContainer.scrollWidth) {
       const { right: after } = this.progressWrapper.getBoundingClientRect()
-      let delta = after - before
-      // to limit compounding floating-point drift
-      // we need to round to the half px furthest from 0
-      delta *= 2
-      delta = delta < 0 ? Math.floor(delta) : Math.ceil(delta)
-      delta /= 2
+      const delta = utils.roundToHalfAwayFromZero(after - before)
       this.scrollContainer.scrollLeft += delta
     }
   }
@@ -711,7 +944,7 @@ class Renderer extends EventEmitter<RendererEvents> {
     this.reRender()
   }
 
-  private scrollIntoView(progress: number, isPlaying = false) {
+  private scrollIntoView(progress: number, duration: number, isPlaying = false, previousProgress?: number) {
     const { scrollLeft, scrollWidth, clientWidth } = this.scrollContainer
     const progressWidth = progress * scrollWidth
     const startEdge = scrollLeft
@@ -719,44 +952,54 @@ class Renderer extends EventEmitter<RendererEvents> {
     const middle = clientWidth / 2
 
     if (this.isDragging) {
-      // Scroll when dragging close to the edge of the viewport
-      const minGap = 30
-      if (progressWidth + minGap > endEdge) {
-        this.scrollContainer.scrollLeft += minGap
-      } else if (progressWidth - minGap < startEdge) {
-        this.scrollContainer.scrollLeft -= minGap
-      }
+      // Edge scrolling during drag is handled by the rAF loop in startEdgeScroll
+      return
     } else {
+      // How far the cursor has moved since the previous update, at the current
+      // zoom: further than the smoothing step when updates are slower than 60/s
+      const moved = previousProgress === undefined ? 0 : (progress - previousProgress) * scrollWidth
+
+      // Where the view starts once a cursor out of view is brought into it
+      let viewStart = scrollLeft
       if (progressWidth < startEdge || progressWidth > endEdge) {
-        this.scrollContainer.scrollLeft = progressWidth - (this.options.autoCenter ? middle : 0)
+        viewStart = progressWidth - (this.options.autoCenter ? middle : 0)
+        this.scrollContainer.scrollLeft = viewStart
       }
 
       // Keep the cursor centered when playing
-      const center = progressWidth - scrollLeft - middle
+      const center = progressWidth - viewStart - middle
       if (isPlaying && this.options.autoCenter && center > 0) {
-        this.scrollContainer.scrollLeft += Math.min(center, 10)
+        const pixelsPerSecond = scrollWidth / duration
+        if (pixelsPerSecond <= LOW_ZOOM_PIXELS_PER_SECOND_THRESHOLD) {
+          // At most the smoothing step, or where the cursor has moved further
+          // than that, at most the step more than it moved, so that the view
+          // keeps gaining on it a step at a time
+          const step = moved > SMOOTH_SCROLL_MAX_DELTA ? moved + SMOOTH_SCROLL_MAX_DELTA : SMOOTH_SCROLL_MAX_DELTA
+          this.scrollContainer.scrollLeft += Math.min(center, step)
+        } else {
+          this.scrollContainer.scrollLeft += center
+        }
       }
-    }
-
-    // Emit the scroll event
-    {
-      const newScroll = this.scrollContainer.scrollLeft
-      const startX = newScroll / scrollWidth
-      const endX = (newScroll + clientWidth) / scrollWidth
-      this.emit('scroll', startX, endX, newScroll, newScroll + clientWidth)
     }
   }
 
   renderProgress(progress: number, isPlaying?: boolean) {
     if (isNaN(progress)) return
+    // Kept on every update, scrolled or not (dragging, auto-scroll off), so
+    // that the next scroll measures only the cursor's movement since this one
+    const previousProgress = this.lastProgress
+    this.lastProgress = progress
     const percents = progress * 100
-    this.canvasWrapper.style.clipPath = `polygon(${percents}% 0, 100% 0, 100% 100%, ${percents}% 100%)`
+    this.canvasWrapper.style.setProperty('--waveform-progress', `${progress}`)
     this.progressWrapper.style.width = `${percents}%`
     this.cursor.style.left = `${percents}%`
-    this.cursor.style.transform = `translateX(-${Math.round(percents) === 100 ? this.options.cursorWidth : 0}px)`
+    this.cursor.style.transform = this.options.cursorWidth
+      ? `translateX(-${progress * this.options.cursorWidth}px)`
+      : ''
 
-    if (this.isScrollable && this.options.autoScroll) {
-      this.scrollIntoView(progress, isPlaying)
+    // Only scroll if we have valid audio data to prevent race conditions during loading
+    if (this.isScrollable.value && this.options.autoScroll && this.audioData && this.audioData.duration > 0) {
+      this.scrollIntoView(progress, this.audioData.duration, isPlaying, previousProgress)
     }
   }
 
@@ -778,7 +1021,11 @@ class Renderer extends EventEmitter<RendererEvents> {
         return new Promise<Blob>((resolve, reject) => {
           canvas.toBlob(
             (blob) => {
-              blob ? resolve(blob) : reject(new Error('Could not export image'))
+              if (blob) {
+                resolve(blob)
+              } else {
+                reject(new Error('Could not export image'))
+              }
             },
             format,
             quality,

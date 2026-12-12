@@ -1,35 +1,51 @@
-async function watchProgress(response: Response, progressCallback: (percentage: number) => void) {
+async function watchProgress(response: Response, progressCallback: (percentage: number) => void, signal?: AbortSignal) {
   if (!response.body || !response.headers) return
   const reader = response.body.getReader()
 
   const contentLength = Number(response.headers.get('Content-Length')) || 0
   let receivedLength = 0
 
-  // Process the data
-  const processChunk = async (value: Uint8Array | undefined) => {
-    // Add to the received length
-    receivedLength += value?.length || 0
-    const percentage = Math.round((receivedLength / contentLength) * 100)
-    progressCallback(percentage)
+  // Abort the reader when the signal fires
+  const onAbort = () => {
+    reader.cancel()
   }
 
-  const read = async () => {
-    let data
-    try {
-      data = await reader.read()
-    } catch {
-      // Ignore errors because we can only handle the main response
+  if (signal) {
+    if (signal.aborted) {
+      reader.cancel()
       return
     }
-
-    // Continue reading data until done
-    if (!data.done) {
-      processChunk(data.value)
-      await read()
-    }
+    signal.addEventListener('abort', onAbort, { once: true })
   }
 
-  read()
+  // Use iteration instead of recursion to avoid stack issues
+  try {
+    while (true) {
+      const data = await reader.read()
+
+      if (data.done) {
+        break
+      }
+
+      receivedLength += data.value?.length || 0
+
+      // Only report progress if Content-Length is available and non-zero
+      if (contentLength > 0) {
+        const percentage = Math.round((receivedLength / contentLength) * 100)
+        progressCallback(percentage)
+      }
+    }
+  } catch (err) {
+    // Ignore abort errors from reader cancellation
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    // Ignore other errors because we can only handle the main response
+    console.warn('Progress tracking error:', err)
+  } finally {
+    // Remove the abort listener to prevent leaks
+    if (signal) {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
 }
 
 async function fetchBlob(
@@ -45,9 +61,18 @@ async function fetchBlob(
   }
 
   // Read the data to track progress
-  watchProgress(response.clone(), progressCallback)
+  // Pass the abort signal so the progress reader can be cancelled
+  watchProgress(response.clone(), progressCallback, requestInit?.signal ?? undefined)
 
-  return response.blob()
+  // response.blob() can fail for some large files, while arrayBuffer() succeeds
+  const fallback = response.clone()
+  try {
+    return await response.blob()
+  } catch (err) {
+    if (requestInit?.signal?.aborted) throw err
+    const buffer = await fallback.arrayBuffer()
+    return new Blob([buffer], { type: fallback.headers?.get('Content-Type') || '' })
+  }
 }
 
 const Fetcher = {

@@ -2,9 +2,11 @@
  * Minimap is a tiny copy of the main waveform serving as a navigation tool.
  */
 
-import BasePlugin, { type BasePluginEvents } from '../base-plugin.js'
+import { type BasePluginEvents } from '../base-plugin.js'
+import { definePlugin } from '../define-plugin.js'
+import { bridgeEvents } from '../plugin-utils.js'
 import WaveSurfer, { type WaveSurferOptions } from '../wavesurfer.js'
-import createElement from '../dom.js'
+import createElement, { isHTMLElement } from '../dom.js'
 
 export type MinimapPluginOptions = {
   overlayColor?: string
@@ -32,8 +34,8 @@ export type MinimapPluginEvents = BasePluginEvents & {
   dragend: [relativeX: number]
   /** When the user starts dragging the cursor */
   dragstart: [relativeX: number]
-  /** When the user interacts with the waveform (i.g. clicks or drags on it) */
-  interaction: []
+  /** When a click or drag on the minimap selects a new time in seconds */
+  interaction: [newTime: number]
   /** After the minimap is created */
   init: []
   /** When the audio is both decoded and can play */
@@ -48,61 +50,40 @@ export type MinimapPluginEvents = BasePluginEvents & {
   timeupdate: [currentTime: number]
 }
 
-class MinimapPlugin extends BasePlugin<MinimapPluginEvents, MinimapPluginOptions> {
-  protected options: MinimapPluginOptions & typeof defaultOptions
-  private minimapWrapper: HTMLElement
-  private miniWavesurfer: WaveSurfer | null = null
-  private overlay: HTMLElement
-  private container: HTMLElement | null = null
+// Pure 1:1 forwarders from the nested mini wavesurfer to the plugin's own
+// event stream — no side effects beyond re-emitting under the same name.
+// 'click', 'drag' and 'ready' are handled manually below because they carry
+// extra logic (seeking the main waveform, debounced drag-to-seek, syncing
+// the minimap position) in addition to forwarding. 'destroy' is not
+// forwarded: the forwarders are always removed before the nested instance
+// is destroyed (see destroyMinimap), and the plugin emits its own 'destroy'.
+const FORWARDED_MINI_EVENTS: Array<keyof MinimapPluginEvents & string> = [
+  'audioprocess',
+  'dblclick',
+  'decode',
+  'dragend',
+  'dragstart',
+  'interaction',
+  'init',
+  'redraw',
+  'redrawcomplete',
+  'seeking',
+  'timeupdate',
+]
 
-  constructor(options: MinimapPluginOptions) {
-    super(options)
-    this.options = Object.assign({}, defaultOptions, options)
+const MinimapPlugin = definePlugin<MinimapPluginOptions, MinimapPluginEvents, object>(
+  'MinimapPlugin',
+  (ctx, options) => {
+    const opts: MinimapPluginOptions & typeof defaultOptions = Object.assign({}, defaultOptions, options)
 
-    this.minimapWrapper = this.initMinimapWrapper()
-    this.overlay = this.initOverlay()
-  }
-
-  public static create(options: MinimapPluginOptions) {
-    return new MinimapPlugin(options)
-  }
-
-  /** Called by wavesurfer, don't call manually */
-  onInit() {
-    if (!this.wavesurfer) {
-      throw Error('WaveSurfer is not initialized')
-    }
-
-    if (this.options.container) {
-      if (typeof this.options.container === 'string') {
-        this.container = document.querySelector(this.options.container) as HTMLElement
-      } else if (this.options.container instanceof HTMLElement) {
-        this.container = this.options.container
-      }
-      this.container?.appendChild(this.minimapWrapper)
-    } else {
-      this.container = this.wavesurfer.getWrapper().parentElement
-      this.container?.insertAdjacentElement(this.options.insertPosition, this.minimapWrapper)
-    }
-
-    this.initWaveSurferEvents()
-
-    Promise.resolve().then(() => {
-      this.initMinimap()
-    })
-  }
-
-  private initMinimapWrapper(): HTMLElement {
-    return createElement('div', {
+    const minimapWrapper = createElement('div', {
       part: 'minimap',
       style: {
         position: 'relative',
       },
     })
-  }
 
-  private initOverlay(): HTMLElement {
-    return createElement(
+    const overlay = createElement(
       'div',
       {
         part: 'minimap-overlay',
@@ -112,145 +93,224 @@ class MinimapPlugin extends BasePlugin<MinimapPluginEvents, MinimapPluginOptions
           left: '0',
           top: '0',
           bottom: '0',
-          transition: 'left 100ms ease-out',
+          transition: 'left 100ms ease-out, width 100ms ease-out',
           pointerEvents: 'none',
-          backgroundColor: this.options.overlayColor,
+          backgroundColor: opts.overlayColor,
         },
       },
-      this.minimapWrapper,
+      minimapWrapper,
     )
-  }
 
-  private initMinimap() {
-    if (this.miniWavesurfer) {
-      this.miniWavesurfer.destroy()
-      this.miniWavesurfer = null
+    // Resolve and attach the wrapper. A missing/invalid `container` selector
+    // is a SILENT no-op here (matches the pre-port behavior) — unlike
+    // resolveContainer(), which throws. Do not switch this to
+    // resolveContainer().
+    if (opts.container) {
+      let container: HTMLElement | null = null
+      if (typeof opts.container === 'string') {
+        container = document.querySelector(opts.container) as HTMLElement | null
+      } else if (isHTMLElement(opts.container)) {
+        container = opts.container
+      }
+      container?.appendChild(minimapWrapper)
+    } else {
+      const container = ctx.wavesurfer.getWrapper().parentElement
+      container?.insertAdjacentElement(opts.insertPosition, minimapWrapper)
+    }
+    ctx.scope.add(() => minimapWrapper.remove())
+
+    let miniWavesurfer: WaveSurfer | null = null
+    let miniScope = ctx.scope.child()
+    // Cancel function for the pending debounced-seek timeout, registered on
+    // ctx.scope (not miniScope) so it survives a minimap reinit (e.g. on
+    // 'decode') and is only ever cancelled explicitly below.
+    let cancelDragTimeout: (() => void) | null = null
+
+    function renderMainProgress(progress: number) {
+      ctx.wavesurfer.getRenderer().renderProgress(progress, ctx.wavesurfer.isPlaying())
     }
 
-    if (!this.wavesurfer) return
-
-    const data = this.wavesurfer.getDecodedData()
-    const media = this.wavesurfer.getMediaElement()
-    if (!data || !media) return
-
-    const peaks = []
-    for (let i = 0; i < data.numberOfChannels; i++) {
-      peaks.push(data.getChannelData(i))
+    function renderMinimapProgress(progress: number) {
+      if (!miniWavesurfer) return
+      miniWavesurfer.getRenderer().renderProgress(progress, ctx.wavesurfer.isPlaying())
     }
 
-    this.miniWavesurfer = WaveSurfer.create({
-      ...this.options,
-      container: this.minimapWrapper,
-      minPxPerSec: 0,
-      fillParent: true,
-      media,
-      peaks,
-      duration: data.duration,
+    function syncMinimapPosition(currentTime: number) {
+      if (!miniWavesurfer) return
+
+      const duration = ctx.wavesurfer.getDuration()
+      if (!duration) return
+
+      if (miniWavesurfer.getDuration()) {
+        miniWavesurfer.setTime(currentTime)
+      } else {
+        renderMinimapProgress(currentTime / duration)
+      }
+    }
+
+    function onMinimapDrag(relativeX: number) {
+      renderMainProgress(relativeX)
+
+      cancelDragTimeout?.()
+      cancelDragTimeout = null
+
+      let debounceTime = 0
+      const dragToSeek = opts.dragToSeek
+
+      if (!ctx.wavesurfer.isPlaying() && dragToSeek === true) {
+        debounceTime = 200
+      } else if (!ctx.wavesurfer.isPlaying() && dragToSeek && typeof dragToSeek === 'object') {
+        debounceTime = dragToSeek.debounceTime ?? 200
+      }
+
+      cancelDragTimeout = ctx.scope.timeout(() => {
+        ctx.wavesurfer.seekTo(relativeX)
+        cancelDragTimeout = null
+      }, debounceTime)
+    }
+
+    function updateOverlay(startTime?: number, endTime?: number) {
+      const duration = ctx.wavesurfer.getDuration()
+      if (!duration) return
+
+      if (startTime === undefined || endTime === undefined) {
+        const waveformWidth = ctx.wavesurfer.getWrapper().clientWidth || 1
+        const visibleWidth = ctx.wavesurfer.getWidth()
+        const scrollLeft = ctx.wavesurfer.getScroll()
+
+        startTime = (scrollLeft / waveformWidth) * duration
+        endTime = ((scrollLeft + visibleWidth) / waveformWidth) * duration
+      }
+
+      const clampedStartTime = Math.min(Math.max(startTime, 0), duration)
+      const clampedEndTime = Math.min(Math.max(endTime, clampedStartTime), duration)
+      const overlayLeft = (clampedStartTime / duration) * 100
+      const overlayWidth = ((clampedEndTime - clampedStartTime) / duration) * 100
+
+      overlay.style.left = `${overlayLeft}%`
+      overlay.style.width = `${Math.min(overlayWidth, 100 - overlayLeft)}%`
+    }
+
+    // Dispose the current bridge scope FIRST (unsubscribing the mini
+    // wavesurfer's event forwarders), THEN destroy the nested instance, THEN
+    // replace miniScope with a fresh child. This order means the nested
+    // instance's own 'destroy' event fires with nothing of ours listening, so
+    // recreating the minimap (e.g. on 'decode') never re-emits the plugin's
+    // own 'destroy' event.
+    function destroyMinimap() {
+      const mini = miniWavesurfer
+      miniWavesurfer = null
+      miniScope.dispose()
+      mini?.destroy()
+      miniScope = ctx.scope.child()
+
+      cancelDragTimeout?.()
+      cancelDragTimeout = null
+    }
+
+    function initMinimap() {
+      destroyMinimap()
+
+      const data = ctx.wavesurfer.getDecodedData()
+      if (!data) return
+
+      const peaks = []
+      for (let i = 0; i < data.numberOfChannels; i++) {
+        peaks.push(data.getChannelData(i))
+      }
+
+      miniWavesurfer = WaveSurfer.create({
+        ...opts,
+        container: minimapWrapper,
+        minPxPerSec: 0,
+        fillParent: true,
+        url: undefined,
+        media: undefined,
+        peaks,
+        duration: data.duration,
+      })
+
+      syncMinimapPosition(ctx.wavesurfer.getCurrentTime())
+
+      bridgeEvents<MinimapPluginEvents>(
+        miniScope,
+        miniWavesurfer,
+        { emit: ctx.emit as (event: never, ...args: never[]) => void },
+        FORWARDED_MINI_EVENTS,
+      )
+
+      miniScope.add(
+        miniWavesurfer.on('click', (relativeX, relativeY) => {
+          ctx.wavesurfer.seekTo(relativeX)
+          ctx.emit('click', relativeX, relativeY)
+        }),
+      )
+
+      miniScope.add(
+        miniWavesurfer.on('drag', (relativeX) => {
+          onMinimapDrag(relativeX)
+          ctx.emit('drag', relativeX)
+        }),
+      )
+
+      miniScope.add(
+        miniWavesurfer.on('ready', () => {
+          updateOverlay()
+          syncMinimapPosition(ctx.wavesurfer.getCurrentTime() || 0)
+          ctx.emit('ready')
+        }),
+      )
+    }
+
+    // Final teardown: tear down the nested wavesurfer the same way a
+    // reinit would. `ctx.scope`'s children (the current `miniScope`) are
+    // already disposed by the time this disposer runs (Scope disposes
+    // children before its own disposers), so the `miniScope.dispose()`
+    // inside `destroyMinimap()` is a no-op here — only `mini?.destroy()`
+    // and the timeout clear actually do anything.
+    ctx.scope.add(() => destroyMinimap())
+
+    ctx.scope.add(
+      ctx.wavesurfer.on('decode', () => {
+        initMinimap()
+      }),
+    )
+
+    ctx.scope.add(
+      ctx.wavesurfer.on('timeupdate', (currentTime: number) => {
+        syncMinimapPosition(currentTime)
+      }),
+    )
+
+    ctx.scope.add(
+      ctx.wavesurfer.on('drag', (relativeX: number) => {
+        renderMinimapProgress(relativeX)
+      }),
+    )
+
+    ctx.scope.add(
+      ctx.wavesurfer.on('scroll', (startTime: number, endTime: number) => {
+        updateOverlay(startTime, endTime)
+      }),
+    )
+
+    ctx.scope.add(
+      ctx.wavesurfer.on('redraw', () => {
+        updateOverlay()
+      }),
+    )
+
+    Promise.resolve().then(() => {
+      // The plugin may have been destroyed before this microtask runs
+      // (e.g. destroy() called synchronously right after registerPlugin());
+      // ctx.scope.disposed mirrors the old `if (!this.wavesurfer) return`
+      // guard for that race.
+      if (ctx.scope.disposed) return
+      initMinimap()
     })
 
-    this.subscriptions.push(
-      this.miniWavesurfer.on('audioprocess', (currentTime) => {
-        this.emit('audioprocess', currentTime)
-      }),
-
-      this.miniWavesurfer.on('click', (relativeX, relativeY) => {
-        this.emit('click', relativeX, relativeY)
-      }),
-
-      this.miniWavesurfer.on('dblclick', (relativeX, relativeY) => {
-        this.emit('dblclick', relativeX, relativeY)
-      }),
-
-      this.miniWavesurfer.on('decode', (duration) => {
-        this.emit('decode', duration)
-      }),
-
-      this.miniWavesurfer.on('destroy', () => {
-        this.emit('destroy')
-      }),
-
-      this.miniWavesurfer.on('drag', (relativeX) => {
-        this.emit('drag', relativeX)
-      }),
-
-      this.miniWavesurfer.on('dragend', (relativeX) => {
-        this.emit('dragend', relativeX)
-      }),
-
-      this.miniWavesurfer.on('dragstart', (relativeX) => {
-        this.emit('dragstart', relativeX)
-      }),
-
-      this.miniWavesurfer.on('interaction', () => {
-        this.emit('interaction')
-      }),
-
-      this.miniWavesurfer.on('init', () => {
-        this.emit('init')
-      }),
-
-      this.miniWavesurfer.on('ready', () => {
-        this.emit('ready')
-      }),
-
-      this.miniWavesurfer.on('redraw', () => {
-        this.emit('redraw')
-      }),
-
-      this.miniWavesurfer.on('redrawcomplete', () => {
-        this.emit('redrawcomplete')
-      }),
-
-      this.miniWavesurfer.on('seeking', (currentTime) => {
-        this.emit('seeking', currentTime)
-      }),
-
-      this.miniWavesurfer.on('timeupdate', (currentTime) => {
-        this.emit('timeupdate', currentTime)
-      }),
-    )
-  }
-
-  private getOverlayWidth(): number {
-    const waveformWidth = this.wavesurfer?.getWrapper().clientWidth || 1
-    return Math.round((this.minimapWrapper.clientWidth / waveformWidth) * 100)
-  }
-
-  private onRedraw() {
-    const overlayWidth = this.getOverlayWidth()
-    this.overlay.style.width = `${overlayWidth}%`
-  }
-
-  private onScroll(startTime: number) {
-    if (!this.wavesurfer) return
-    const duration = this.wavesurfer.getDuration()
-    this.overlay.style.left = `${(startTime / duration) * 100}%`
-  }
-
-  private initWaveSurferEvents() {
-    if (!this.wavesurfer) return
-
-    this.subscriptions.push(
-      this.wavesurfer.on('decode', () => {
-        this.initMinimap()
-      }),
-
-      this.wavesurfer.on('scroll', (startTime: number) => {
-        this.onScroll(startTime)
-      }),
-
-      this.wavesurfer.on('redraw', () => {
-        this.onRedraw()
-      }),
-    )
-  }
-
-  /** Unmount */
-  public destroy() {
-    this.miniWavesurfer?.destroy()
-    this.minimapWrapper.remove()
-    super.destroy()
-  }
-}
+    return {}
+  },
+)
 
 export default MinimapPlugin
